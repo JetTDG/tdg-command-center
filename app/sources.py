@@ -38,12 +38,6 @@ def _year_matches(value, year: int) -> bool:
     return bool(value and value.year == year)
 
 
-def _pending_in_year(transaction, year: int) -> bool:
-    projected = getattr(transaction, "projected_close_date", None)
-    if projected:
-        return _year_matches(projected, year)
-    return getattr(transaction, "year", None) == year
-
 
 def _closed_gci(transaction) -> dict[str, float]:
     base_gci = _number(getattr(transaction, "gci", None))
@@ -133,7 +127,7 @@ def build_source_dashboard(
 ) -> dict:
     """Aggregate source production using the current FUB source when linked.
 
-    Closed and pending are selected by their reporting dates. Active listings
+    Closed is selected by its reporting date; pending is current inventory. Active listings
     are current inventory. Signed buyers must be Active, signed in the selected
     year, and not expired as of the report date. Unlinked transactions fall
     back to the saved transaction source and are explicitly marked.
@@ -166,7 +160,7 @@ def build_source_dashboard(
         if status == "closed" and _year_matches(getattr(transaction, "close_date", None), year):
             stage = "closed"
             volume = recognized_volume(transaction_type, getattr(transaction, "sale_price", None))
-        elif status == "pending" and _pending_in_year(transaction, year):
+        elif status == "pending":
             stage = "pending"
             volume = recognized_volume(transaction_type, getattr(transaction, "sale_price", None))
         elif status == "active" and transaction_type in LISTING_TYPES:

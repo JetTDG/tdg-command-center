@@ -22,6 +22,13 @@
   {% if t %}
   <input type="hidden" name="opened_updated_at" value="{{ t.updated_at.isoformat() if t.updated_at else '' }}">
   {% endif %}
+  {% if t and t.is_certifiable_listing and current_user.is_admin %}
+  <div class="mb-3">
+    <input type="hidden" name="tdg_certified_present" value="1">
+    <label><input type="checkbox" name="tdg_certified" {% if t.tdg_certified %}checked{% endif %}> TDG Certified</label>
+    {% include 'main/_certification_details.html' %}
+  </div>
+  {% endif %}
   <div class="row g-3">
 
     {# ── SECTION: Core Info ───────────────────────────────────────── #}

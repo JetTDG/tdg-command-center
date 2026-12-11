@@ -7,14 +7,41 @@
 <div class="d-flex align-items-center justify-content-between mb-4 flex-wrap gap-2">
   <div>
     <h1 class="h4 fw-bold mb-1" style="color:#1a1d23;">🏢 Golden Letter Analytics</h1>
-    <p class="text-muted mb-0" style="font-size:13px;">QR page-load events · form submits · SMS taps · attributed inbound calls/texts by city</p>
+    <p class="text-muted mb-0" style="font-size:13px;">Cleaned QR engagement · identified mailed recipients · form submissions · attributed responses</p>
   </div>
   <div class="d-flex align-items-center gap-2 flex-wrap">
-    <span class="badge" style="background:#c9a84c20;color:#c9a84c;font-size:12px;padding:7px 14px;border:1px solid #c9a84c40;border-radius:20px;font-weight:600;">
+    <span class="badge" style="background:#c9a84c20;color:#8a6a16;font-size:12px;padding:7px 14px;border:1px solid #c9a84c40;border-radius:20px;font-weight:600;">
       <i class="bi bi-envelope me-1"></i>{{ total_letters|default(0) }} letters mailed
     </span>
+    <span class="badge" style="background:#16a34a18;color:#15803d;font-size:12px;padding:7px 14px;border:1px solid #16a34a35;border-radius:20px;font-weight:600;">
+      {{ identified_recipient_count|default(0) }} identified recipient scans
+    </span>
+    <span class="badge" style="background:#2563eb18;color:#1d4ed8;font-size:12px;padding:7px 14px;border:1px solid #2563eb35;border-radius:20px;font-weight:600;">
+      {{ valid_event_count|default(0) }} included events of {{ raw_event_count|default(0) }} retained raw
+    </span>
+    <span class="badge" style="background:#6b728018;color:#6b7280;font-size:12px;padding:7px 14px;border:1px solid #6b728035;border-radius:20px;font-weight:600;">
+      {{ excluded_event_count|default(0) }} bot/test/duplicate events excluded
+    </span>
+    {% if fub_sync_error_count|default(0) > 0 %}
+    <span class="badge" style="background:#dc262618;color:#b91c1c;font-size:12px;padding:7px 14px;border:1px solid #dc262635;border-radius:20px;font-weight:600;">
+      {{ fub_sync_error_count }} FUB sync error{{ 's' if fub_sync_error_count != 1 }}
+    </span>
+    {% endif %}
   </div>
 </div>
+
+{% if excluded_reason_counts %}
+<details class="card border-0 mb-3" style="box-shadow:0 1px 8px rgba(0,0,0,0.06);">
+  <summary class="card-body py-2 px-3" style="cursor:pointer;font-size:13px;color:#4b5563;">
+    <strong>Data quality exclusions</strong> · raw events are retained for audit, but these rows do not affect conversion metrics
+  </summary>
+  <div class="px-3 pb-3 d-flex flex-wrap gap-2">
+    {% for item in excluded_reason_counts %}
+    <span class="badge bg-light text-dark border" style="font-size:12px;padding:7px 10px;">{{ item.label }}: {{ item.count }}</span>
+    {% endfor %}
+  </div>
+</details>
+{% endif %}
 
 {% include '_gl_financial_summary.html' %}
 
@@ -22,7 +49,7 @@
 {% if total_letters > 0 %}
 <div class="row g-3 mb-4">
   {% set kpis = [
-    ("QR Scans",        total_scans,     scan_pct,   "#2563EB", "bi-qr-code-scan",  "of letters scanned"),
+    ("Included QR Scans", total_scans,     scan_pct,   "#2563EB", "bi-qr-code-scan",  "browser events after exclusions"),
     ("Form Submits",    total_forms,     form_pct,   "#16a34a", "bi-ui-checks",     "of letters → form"),
     ("SMS Taps",        total_sms,       sms_pct,    "#c9a84c", "bi-chat-text",     "of letters → text"),
     ("Inbound Calls",   total_calls,     calls_pct,  "#0891b2", "bi-telephone-inbound", "calls to GL numbers"),

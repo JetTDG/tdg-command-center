@@ -263,6 +263,7 @@ function monthChanged() {
           <th class="col-hdr" data-col="51" style="width:108px"><div class="col-hdr-inner"><span class="hdr-label">Admin</span><span class="hdr-btns"><span class="fbtn">▾</span><span class="sbtn">⇅</span></span></div></th>
           <th class="col-hdr" data-col="52" style="width:100px"><div class="col-hdr-inner"><span class="hdr-label">Amt Paid</span><span class="hdr-btns"><span class="fbtn">▾</span><span class="sbtn">⇅</span></span></div></th>
           <th class="col-hdr" data-col="53" style="width:145px"><div class="col-hdr-inner"><span class="hdr-label">Notes</span><span class="hdr-btns"><span class="fbtn">▾</span><span class="sbtn">⇅</span></span></div></th>
+          {% if current_user.is_admin %}<th style="width:220px">TDG Certified</th>{% endif %}
           <th class="col-hdr" style="position:sticky;right:0;width:108px;z-index:25;background:#f8f9fa"><div class="col-hdr-inner">Actions</div></th>
         </tr>
       </thead>
@@ -424,6 +425,15 @@ function monthChanged() {
           <td data-val="{{ t.amt_paid or '' }}"><span class="ec num" data-field="amt_paid" data-tid="{{ t.id }}">{{ "{:,.0f}".format(t.amt_paid) if t.amt_paid else '' }}</span></td>
           {# Notes col 53 #}
           <td data-val="{{ t.notes or '' }}"><span class="ec" data-field="notes" data-tid="{{ t.id }}">{{ t.notes or '' }}</span></td>
+          {% if current_user.is_admin %}
+          <td>
+            {% if t.is_certifiable_listing %}
+            <input type="checkbox" class="tdg-certification" aria-label="TDG Certified for {{ t.address or t.client_name }}"
+                   data-url="{{ url_for('main.set_listing_certification', tid=t.id) }}" {% if t.tdg_certified %}checked{% endif %}>
+            {% include 'main/_certification_details.html' %}
+            {% endif %}
+          </td>
+          {% endif %}
           {# Actions — sticky right #}
           <td style="position:sticky;right:0;background:#fff;white-space:nowrap;z-index:10">
             <a href="{{ url_for('main.edit_transaction', tid=t.id) }}" class="btn btn-sm btn-outline-secondary py-0 px-1">Edit</a>
@@ -1188,6 +1198,25 @@ document.getElementById('clear-filters-btn').addEventListener('click', function(
 // Close on outside click
 document.addEventListener('click', e => {
   if (!dd.contains(e.target) && !e.target.closest('.col-hdr')) dd.style.display='none';
+});
+
+// Certification uses a dedicated strict admin endpoint, never generic inline edits.
+document.querySelectorAll('.tdg-certification').forEach(box => {
+  box.addEventListener('change', async () => {
+    box.disabled = true;
+    try {
+      const response = await fetch(box.dataset.url, {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({certified: box.checked})
+      });
+      if (!response.ok || response.redirected) throw new Error('Certification was not saved. Refresh and try again.');
+      window.location.reload(); // show authoritative date/actor and conflict timestamp
+    } catch (error) {
+      box.checked = !box.checked;
+      box.disabled = false;
+      alert(error.message);
+    }
+  });
 });
 
 // Seed totals on page load (all rows visible)

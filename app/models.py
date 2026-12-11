@@ -46,6 +46,17 @@ class ScorecardAccess(db.Model):
     user = db.relationship('User', foreign_keys=[user_id])
 
 
+class ISAScorecardSnapshot(db.Model):
+    """Validated weekly ISA view, independent of agent production attribution."""
+    __tablename__ = 'isa_scorecard_snapshots'
+    __table_args__ = (db.UniqueConstraint('week_start', name='uq_isa_scorecard_week'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    week_start = db.Column(db.String(10), nullable=False, index=True)
+    collected_at = db.Column(db.String(35), nullable=False)
+    payload_json = db.Column(db.Text, nullable=False)
+
+
 class Agent(db.Model):
     __tablename__ = 'agents'
     id = db.Column(db.Integer, primary_key=True)
@@ -76,6 +87,15 @@ class Transaction(db.Model):
     sub_status = db.Column(db.String(50))
     lead_type = db.Column(db.String(30))          # Team, Agent
     lead_source = db.Column(db.String(100))       # SOI, Zillow, Veterans United, etc.
+
+    # Naive UTC, matching all other persisted timestamps in this app.
+    tdg_certified = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    tdg_certified_at = db.Column(db.DateTime)
+    tdg_certified_by = db.Column(db.String(120))
+
+    @property
+    def is_certifiable_listing(self):
+        return self.transaction_type in ('Listing', 'CRE Listing')
 
     # Property
     address = db.Column(db.String(300))
@@ -442,25 +462,85 @@ class AuditLog(db.Model):
         return f'<AuditLog {self.table_name}#{self.record_id} {self.field_name}>'
 
 
+class GLRecipient(db.Model):
+    """One mailed CRE Golden Letter recipient with an opaque per-piece QR token."""
+    __tablename__ = 'gl_recipients'
+
+    id = db.Column(db.Integer, primary_key=True)
+    campaign_slug = db.Column(db.String(80), nullable=False, index=True)
+    token_digest = db.Column(db.String(64), nullable=False, unique=True, index=True)
+    property_id = db.Column(db.String(50), nullable=False)
+    fub_person_id = db.Column(db.String(50), nullable=False, index=True)
+    owner_name = db.Column(db.String(200))
+    property_address = db.Column(db.String(300), nullable=False)
+    city = db.Column(db.String(80))
+    vertical = db.Column(db.String(80))
+    campaign_tag = db.Column(db.String(120))
+    status = db.Column(db.String(20), nullable=False, default='ready', index=True)
+    first_engaged_at = db.Column(db.DateTime, index=True)
+    last_engaged_at = db.Column(db.DateTime)
+    fub_sync_status = db.Column(db.String(30), nullable=False, default='not_started', index=True)
+    fub_sync_error = db.Column(db.Text)
+    fub_synced_at = db.Column(db.DateTime)
+    assigned_user_id = db.Column(db.Integer)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        db.UniqueConstraint('campaign_slug', 'property_id', name='uq_gl_recipient_campaign_property'),
+    )
+
+
+class GLFUBIntent(db.Model):
+    """Durable, uniquely keyed external-effect intent for one recipient scan."""
+    __tablename__ = 'gl_fub_intents'
+
+    id = db.Column(db.Integer, primary_key=True)
+    recipient_id = db.Column(db.Integer, db.ForeignKey('gl_recipients.id'), nullable=False, index=True)
+    intent_key = db.Column(db.String(180), nullable=False, unique=True)
+    kind = db.Column(db.String(20), nullable=False, index=True)
+    state = db.Column(db.String(20), nullable=False, default='pending', index=True)
+    attempt_id = db.Column(db.String(36), nullable=True)
+    claimed_at = db.Column(db.DateTime, nullable=True)
+    completed_at = db.Column(db.DateTime, nullable=True)
+    last_error = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+    recipient = db.relationship('GLRecipient', backref=db.backref('fub_intents', lazy=True))
+
+
 class GLScan(db.Model):
-    """Tracks every QR scan + form submission from Commercial Golden Letter landing pages."""
+    """Auditable CRE GL interactions. Invalid rows remain retained but excluded."""
     __tablename__ = 'gl_scans'
     id           = db.Column(db.Integer, primary_key=True)
-    slug         = db.Column(db.String(80), nullable=False, index=True)   # e.g. "fraser-industrial"
+    slug         = db.Column(db.String(80), nullable=False, index=True)
     city         = db.Column(db.String(80))
     vertical     = db.Column(db.String(80))
-    event_type   = db.Column(db.String(20), nullable=False)               # "scan" | "sms_tap" | "form_submit"
+    event_type   = db.Column(db.String(20), nullable=False)
     name         = db.Column(db.String(120))
     phone        = db.Column(db.String(30))
     address      = db.Column(db.String(200))
-    fub_id       = db.Column(db.String(50))                               # FUB person id after push
-    fub_status   = db.Column(db.String(30))                               # "created" | "updated" | "error" | None
+    fub_id       = db.Column(db.String(50))
+    fub_status   = db.Column(db.String(30))
+    fub_attempt_id = db.Column(db.String(36))
+    fub_claimed_at = db.Column(db.DateTime)
     ip           = db.Column(db.String(60))
     user_agent   = db.Column(db.String(300))
+    recipient_id = db.Column(db.Integer, db.ForeignKey('gl_recipients.id'), index=True)
+    session_hash = db.Column(db.String(64), index=True)
+    payload_hash = db.Column(db.String(64))
+    quality_status = db.Column(db.String(20), nullable=False, default='unreviewed', index=True)
+    quality_reason = db.Column(db.String(80), nullable=False, default='pending_review')
+    reviewed_at = db.Column(db.DateTime)
     created_at   = db.Column(db.DateTime, default=datetime.utcnow, index=True)
 
+    recipient = db.relationship('GLRecipient', backref=db.backref('events', lazy=True))
+
+    __table_args__ = (
+        db.UniqueConstraint('slug', 'event_type', 'session_hash', name='uq_gl_scan_scope_event_session'),
+    )
+
     def __repr__(self):
-        return f'<GLScan {self.slug} {self.event_type} {self.created_at}>'
+        return f'<GLScan {self.slug} {self.event_type} {self.quality_status} {self.created_at}>'
 
 
 class SmsConsentEnrollment(db.Model):

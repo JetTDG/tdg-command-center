@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from flask import Blueprint, jsonify, request
+from sqlalchemy import func
 from app import db
 from app.models import Agent, Transaction
 
@@ -70,10 +71,13 @@ def transaction_events():
     if type(payload) is not dict:
         return _deny('invalid_request', 400)
     metric = payload.get('metric')
-    if metric not in ('transaction_event_count', 'transaction_event_details'):
+    if metric not in ('transaction_event_count', 'transaction_event_details',
+                      'transaction_event_agent_counts'):
         return _deny('invalid_request', 400)
     details = metric == 'transaction_event_details'
-    if set(payload) != (_COMMON | {'window_start', 'window_end', 'limit'} if details else _COMMON):
+    agent_counts = metric == 'transaction_event_agent_counts'
+    if set(payload) != (_COMMON | {'window_start', 'window_end'} | ({'limit'} if details else set())
+                        if details or agent_counts else _COMMON):
         return _deny('invalid_request', 400)
     if payload['tenant'] != tenant:
         return _deny('not_available', 403)
@@ -89,8 +93,8 @@ def transaction_events():
             or type(nonce) is not str or not _NONCE.fullmatch(nonce)):
         return _deny('unauthorized', 401) if (type(stamp) is not int or abs(time.time()-stamp) > 60 or type(nonce) is not str or not _NONCE.fullmatch(nonce)) else _deny('invalid_request', 400)
     today = now.astimezone(_ET).date()
-    if details:
-        if type(payload['limit']) is not int or not 1 <= payload['limit'] <= 20:
+    if details or agent_counts:
+        if details and (type(payload['limit']) is not int or not 1 <= payload['limit'] <= 20):
             return _deny('invalid_request', 400)
         first, last = payload['window_start'], payload['window_end']
         if (type(first) is not str or not _ISO.fullmatch(first) or
@@ -117,6 +121,22 @@ def transaction_events():
     result = dict(count=count, event=payload['event'], days=days,
                   window_start=start.isoformat(), window_end=end.isoformat(),
                   as_of=now.isoformat(), source='Jet Center', definition=_DEFINITION)
+    if agent_counts:
+        label = func.coalesce(Agent.name,
+                              func.nullif(func.trim(Transaction.primary_agent_name), ''),
+                              'Unassigned')
+        grouped = (db.session.query(Transaction.primary_agent_id, label,
+                                    func.count(Transaction.id))
+                   .outerjoin(Agent, Transaction.primary_agent_id == Agent.id)
+                   .filter(*filters).group_by(Transaction.primary_agent_id, label).all())
+        by_agent = [{'agent_id': agent_id, 'agent': name, 'count': count}
+                    for agent_id, name, count in grouped]
+        by_agent.sort(key=lambda row: (-row['count'], row['agent'].casefold(),
+                                       -1 if row['agent_id'] is None else row['agent_id']))
+        if len(by_agent) > 500 or sum(row['count'] for row in by_agent) != count:
+            return _deny('incomplete_source', 503)
+        result.update(by_agent=by_agent, complete=True,
+                      attribution='primary_agent_only')
     if details:
         limit = payload['limit']
         records = (db.session.query(Transaction.id, Transaction.address, Agent.name,

@@ -12,5 +12,9 @@ jobs:
           python-version: '3.11'
       - name: Check exact source before release
         run: python scripts/check_retired_ask.py .
+      - name: Check Buyer/Seller Addendum destinations
+        run: python scripts/check_addendum_links.py .
       - name: Prove restoration detection
         run: python -m unittest discover -s tests -p test_retired_ask_source_guard.py -v
+      - name: Prove Addendum link regression detection
+        run: python -m unittest discover -s tests -p test_addendum_source_guard.py -v

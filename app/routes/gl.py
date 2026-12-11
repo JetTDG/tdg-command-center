@@ -1,17 +1,23 @@
 """
 Golden Letter Landing Pages + Analytics
 Routes:
-  GET  /gl/<slug>          — landing page (logs scan event)
-  POST /gl/<slug>/submit   — form submission → DB + FUB
-  GET  /gl/<slug>/qr.png   — serves the QR code image
-  GET  /gl/qr/<slug>.png   — alternate path used in merge script
+  GET  /gl/<slug>          — generic landing page (does not count previews)
+  GET  /gl/r/<token>       — recipient-specific landing page
+  POST /gl/*/engage        — browser-confirmed, deduplicated scan event
+  POST /gl/*/submit        — form submission → DB + FUB
 """
 from __future__ import annotations
 from flask import Blueprint, render_template, request, redirect, send_file, abort, jsonify
 from flask_login import login_required
-from datetime import datetime
+from datetime import datetime, timedelta
 from app import db
-from app.models import GLScan
+from app.models import GLFUBIntent, GLRecipient, GLScan
+from app.gl_tracking import (
+    client_ip_digest,
+    is_automated_user_agent,
+    session_digest,
+    token_digest,
+)
 from app.google_token import decode_google_token_json
 from app.gl_metrics import (
     build_financial_summary,
@@ -19,7 +25,7 @@ from app.gl_metrics import (
     commercial_batches_by_slug,
     parse_company_mailings,
 )
-import os, io, logging, requests as http
+import os, io, json, hashlib, logging, re, requests as http, uuid
 
 log = logging.getLogger(__name__)
 
@@ -120,6 +126,8 @@ PHONE_MAP = {
     # Genesee County Industrial
     "flint-industrial":           ("(810) 207-6329", "18102076329"),
     "genesee-industrial":         ("(810) 207-6329", "18102076329"),
+    "lapeer-industrial":          ("(810) 207-6329", "18102076329"),
+    "lapeer-commercial":          ("(810) 207-6329", "18102076329"),
     # Genesee County Retail
     "flint-retail":               ("(810) 339-8306", "18103398306"),
     "genesee-retail":             ("(810) 339-8306", "18103398306"),
@@ -141,6 +149,10 @@ PHONE_MAP = {
 
 # Reverse map: e164 digits → slug (for webhook routing)
 PHONE_TO_SLUG = {v[1]: k for k, v in PHONE_MAP.items()}
+# Genesee and Lapeer share the same inbound line and shared inbox. Phone-only
+# replies cannot identify the printed county, so preserve the existing Genesee
+# attribution instead of silently changing it when Lapeer is added.
+PHONE_TO_SLUG["18102076329"] = "genesee-industrial"
 # Phone-only replies cannot identify the printed county QR. Attribute to the
 # shared campaign, not erroneously to whichever slug appears last in the map.
 PHONE_TO_SLUG["19894398455"] = "bryan-mid-michigan-industrial"
@@ -156,6 +168,8 @@ SLUG_INBOX = {
     "macomb-retail":         48,
     "flint-industrial":      46,
     "genesee-industrial":    46,
+    "lapeer-industrial":     46,
+    "lapeer-commercial":     46,
     "flint-retail":          49,
     "genesee-retail":        49,
     "oakland-industrial":    43,
@@ -193,9 +207,14 @@ SLUG_INBOX = {
     "arenac-industrial":            62,
     "ogemaw-industrial":            62,
 }
-# New or unowned contacts from only these campaign forms belong to Bryan;
-# existing real-agent ownership is preserved by the pre-existing routing rules.
+# New or unowned contacts use the established campaign group routes.
 DIRECT_GL_AGENT_BY_SLUG = {}
+
+# Verified recipient QR engagements create an additive task without changing
+# contact assignment or pond placement. Lapeer territory belongs to Ryan Ebert.
+RECIPIENT_TASK_AGENT_BY_SLUG = {
+    "lapeer-commercial": 121,
+}
 
 # Slug → FUB CRE Group ID (form submission — round-robin across live members)
 SLUG_GROUP = {
@@ -206,6 +225,7 @@ SLUG_GROUP = {
     "flint-industrial":      27,
     "genesee-industrial":    27,
     "lapeer-industrial":     28,
+    "lapeer-commercial":     28,
     "livingston-industrial": 25,
     "washtenaw-industrial":  24,
     "wayne-industrial":      26,
@@ -482,14 +502,13 @@ def _fub_push(name: str, phone: str, address: str, slug: str, city: str, vertica
       1. Phone match (if phone provided)
       2. Address match (normalized fuzzy — always attempted)
 
-    Routing rules (in order of priority):
-      A. Real agent assigned, NOT in a pond  → tag + AP only. Never touch assignment.
-      B. Real agent assigned, IN a pond      → keep same agent, clear pond (assignedPondId=0), apply AP.
-      C. No real agent / pond-only           → round-robin assign from county group, clear pond, apply AP.
-      D. No match found                      → create new contact, round-robin assign, apply AP.
-      E. Empty address submitted             → caller guards this; returns early.
+    Routing rules:
+      A. Existing contacts keep their assignment and pond placement. Additive fields,
+         AP, note, and campaign-routed task only.
+      B. New contacts may be created with the approved campaign assignment.
+      C. Empty address submissions are rejected by the caller.
 
-    RULE: NEVER move a contact from one real agent to another real agent.
+    RULE: NEVER mutate ownership or pond placement on an existing contact from this public form.
     Returns (fub_id, status)
     """
     try:
@@ -622,71 +641,48 @@ def _fub_push(name: str, phone: str, address: str, slug: str, city: str, vertica
                 phone_to_add = {"value": phone, "type": "mobile"}
             merged_phones = existing_phones + ([phone_to_add] if phone_to_add else [])
 
-            if has_real_agent and not pond_id:
-                # Rule A: Real agent owns it, not in any pond — only add tags + AP, nothing else
-                update_a = {"tags": merged_tags}
-                if merged_addrs != existing_addrs:
-                    update_a["addresses"] = merged_addrs
-                http.put(f"{FUB_BASE}/people/{existing_id}",
-                         json=update_a,
-                         headers=headers, timeout=15)
-                _apply_ap(existing_id, headers, slug)
-                http.post(f"{FUB_BASE}/notes",
-                          json={"personId": existing_id, "body": note_text},
-                          headers=headers, timeout=15)
-                log.info(f"GL: Rule A — existing real-agent contact {existing_id} ('{assigned_name}') — tagged + AP, no reassign")
-                return str(existing_id), "tagged_existing_agent"
-
-            elif has_real_agent and pond_id:
-                # Rule B: Real agent assigned BUT sitting in a pond — keep agent, clear pond, add data only
-                update = {
-                    "tags": merged_tags,
-                    "assignedUserId": assigned_id,   # same agent, explicit re-set
-                    "assignedPondId": 0,              # clear pond
-                }
-                if merged_addrs != existing_addrs:
-                    update["addresses"] = merged_addrs
-                r = http.put(f"{FUB_BASE}/people/{existing_id}",
-                             json=update, headers=headers, timeout=15)
-                if r.status_code in (200, 201):
-                    _apply_ap(existing_id, headers, slug)
-                    http.post(f"{FUB_BASE}/notes",
-                              json={"personId": existing_id, "body": note_text},
-                              headers=headers, timeout=15)
-                    log.info(f"GL: Rule B — contact {existing_id} pond-cleared, kept with agent '{assigned_name}' ({assigned_id}) + AP")
-                    return str(existing_id), "pond_cleared_kept_agent"
-                log.warning(f"GL: Rule B update failed {r.status_code}: {r.text[:200]}")
-                return str(existing_id), "update_failed"
-
-            else:
-                # Rule C: No real agent / pond-only — round-robin assign, clear pond, add data only
-                next_agent = pick_next_agent()
-                update = {
-                    "tags": merged_tags,
-                    "assignedPondId": 0,
-                }
-                if next_agent:
-                    update["assignedUserId"] = next_agent
-                if merged_phones != existing_phones:
-                    update["phones"] = merged_phones
-                if merged_addrs != existing_addrs:
-                    update["addresses"] = merged_addrs
-                if name:
-                    parts = name.strip().split(None, 1)
-                    update["firstName"] = parts[0]
-                    if len(parts) > 1:
-                        update["lastName"] = parts[1]
-                r = http.put(f"{FUB_BASE}/people/{existing_id}",
-                             json=update, headers=headers, timeout=15)
-                if r.status_code in (200, 201):
-                    _apply_ap(existing_id, headers, slug)
-                    http.post(f"{FUB_BASE}/notes",
-                              json={"personId": existing_id, "body": note_text},
-                              headers=headers, timeout=15)
-                    log.info(f"GL: Rule C — pond contact {existing_id} reassigned to agent {next_agent} + AP")
-                    return str(existing_id), "reassigned"
-                log.warning(f"GL: Rule C update failed {r.status_code}: {r.text[:200]}")
-                return str(existing_id), "update_failed"
+            # Public form activity may add fields, tags, a note, AP, and a routed task,
+            # but it never mutates existing contact ownership or pond placement.
+            update = {"tags": all_tags}
+            if addr_to_add:
+                update["addresses"] = [addr_to_add]
+            if phone_to_add:
+                update["phones"] = [phone_to_add]
+            r = http.put(
+                f"{FUB_BASE}/people/{existing_id}",
+                params={"mergeTags": "true", "mergeFields": "true"},
+                json=update, headers=headers, timeout=15,
+            )
+            if r.status_code not in (200, 201):
+                raise RuntimeError(f"FUB existing-person merge failed: {r.status_code}")
+            _apply_ap(existing_id, headers, slug)
+            note_response = http.post(
+                f"{FUB_BASE}/notes",
+                json={"personId": existing_id, "body": note_text},
+                headers=headers, timeout=15,
+            )
+            if note_response.status_code not in (200, 201):
+                raise RuntimeError(f"FUB generic note failed: {note_response.status_code}")
+            task_owner = pick_next_agent()
+            if task_owner:
+                from zoneinfo import ZoneInfo
+                address_key = hashlib.sha256(address.encode("utf-8")).hexdigest()[:12]
+                task_name = f"[CRE-GL-FORM:{slug}:{address_key}] Follow up: {address}"[:200]
+                task_response = http.post(
+                    f"{FUB_BASE}/tasks",
+                    json={
+                        "personId": int(existing_id),
+                        "name": task_name,
+                        "dueDate": datetime.now(ZoneInfo("America/New_York")).date().isoformat(),
+                        "assignedUserId": int(task_owner),
+                    },
+                    headers=headers, timeout=15,
+                )
+                if task_response.status_code not in (200, 201):
+                    raise RuntimeError(f"FUB generic task failed: {task_response.status_code}")
+            status = "tagged_existing_agent" if has_real_agent else "tasked_existing_pond"
+            log.info("GL: existing contact %s preserved; task routed to %s", existing_id, task_owner)
+            return str(existing_id), status
 
         # ── Rule D: New contact — create with round-robin assignment ─────────
         next_agent = pick_next_agent()
@@ -742,20 +738,471 @@ def _fub_push(name: str, phone: str, address: str, slug: str, city: str, vertica
 
 
 def _log_event(slug, city, vertical, event_type, name=None, phone=None,
-               address=None, fub_id=None, fub_status=None):
-    """Write a GL event row to the database."""
+               address=None, fub_id=None, fub_status=None, recipient_id=None,
+               session_hash=None, payload_hash=None, quality_status="valid", quality_reason="source_event"):
+    """Write a retained, quality-labeled GL event row to the database."""
     try:
+        raw_ip = request.access_route[0] if request.access_route else (request.remote_addr or "")
         row = GLScan(
             slug=slug, city=city, vertical=vertical,
             event_type=event_type, name=name, phone=phone, address=address,
             fub_id=fub_id, fub_status=fub_status,
-            ip=request.remote_addr,
+            recipient_id=recipient_id, session_hash=session_hash,
+            payload_hash=payload_hash,
+            quality_status=quality_status, quality_reason=quality_reason,
+            reviewed_at=datetime.utcnow(),
+            ip=client_ip_digest(raw_ip),
             user_agent=request.headers.get("User-Agent", "")[:300],
         )
         db.session.add(row)
         db.session.commit()
+        return row
     except Exception as e:
+        db.session.rollback()
         log.error(f"GL: DB log failed: {e}")
+        return None
+
+
+def _fub_headers():
+    """Build FUB headers without exposing credentials in logs or responses."""
+    import base64
+    fub_key = os.environ.get("FUB_API_KEY", "")
+    if not fub_key:
+        raise RuntimeError("FUB API key unavailable")
+    auth_header = base64.b64encode(f"{fub_key}:".encode()).decode()
+    return {
+        "Authorization": f"Basic {auth_header}",
+        "Content-Type": "application/json",
+        "X-System": "TDG-GL-Recipient-Scan",
+        "X-System-Key": fub_key,
+    }
+
+
+def _intent_marker(recipient: GLRecipient, kind: str) -> str:
+    label = "SCAN" if kind == "note" else "TASK"
+    return f"[CRE-GL-{label}:{recipient.campaign_slug}:{recipient.property_id}]"
+
+
+def _reserve_activation_intents(recipient: GLRecipient) -> list[GLFUBIntent]:
+    """Create one durable intent per provider effect. Unique keys make retries local-idempotent."""
+    from sqlalchemy.exc import IntegrityError
+
+    for kind in ("tags", "note", "task"):
+        key = f"scan:{recipient.campaign_slug}:{recipient.property_id}:{kind}"
+        if GLFUBIntent.query.filter_by(intent_key=key).first():
+            continue
+        try:
+            with db.session.begin_nested():
+                db.session.add(GLFUBIntent(
+                    recipient_id=recipient.id,
+                    intent_key=key,
+                    kind=kind,
+                    state="pending",
+                ))
+                db.session.flush()
+        except IntegrityError:
+            pass
+    db.session.commit()
+    return GLFUBIntent.query.filter_by(recipient_id=recipient.id).order_by(GLFUBIntent.id).all()
+
+
+def _claim_fub_intent(intent_id: int) -> str | None:
+    """Atomically claim one pending or safe-retry intent across Gunicorn workers."""
+    attempt_id = str(uuid.uuid4())
+    claimed = GLFUBIntent.query.filter(
+        GLFUBIntent.id == intent_id,
+        GLFUBIntent.state.in_(["pending", "error"]),
+    ).update({
+        GLFUBIntent.state: "processing",
+        GLFUBIntent.attempt_id: attempt_id,
+        GLFUBIntent.claimed_at: datetime.utcnow(),
+        GLFUBIntent.last_error: None,
+    }, synchronize_session=False)
+    db.session.commit()
+    return attempt_id if claimed == 1 else None
+
+
+def _set_intent_state(intent_id: int, attempt_id: str, state: str, error: str | None = None) -> bool:
+    values = {
+        GLFUBIntent.state: state,
+        GLFUBIntent.last_error: (error or None)[:1000] if error else None,
+    }
+    if state == "completed":
+        values[GLFUBIntent.completed_at] = datetime.utcnow()
+    updated = GLFUBIntent.query.filter_by(id=intent_id, attempt_id=attempt_id).update(
+        values, synchronize_session=False
+    )
+    db.session.commit()
+    return updated == 1
+
+
+def _read_fub_person(recipient: GLRecipient, headers: dict) -> dict:
+    response = http.get(
+        f"{FUB_BASE}/people/{recipient.fub_person_id}", headers=headers, timeout=15
+    )
+    if response.status_code != 200:
+        raise RuntimeError(f"FUB person read failed: {response.status_code}")
+    person = response.json()
+    if str(person.get("id")) != str(recipient.fub_person_id):
+        raise RuntimeError("FUB person identity mismatch")
+    return person
+
+
+def _task_target_for_recipient(recipient: GLRecipient, headers: dict) -> int:
+    """Choose only from the immutable recipient-task route, never mutable contact ownership."""
+    direct_agent = RECIPIENT_TASK_AGENT_BY_SLUG.get(recipient.campaign_slug)
+    if direct_agent:
+        return int(direct_agent)
+    group_id = SLUG_GROUP.get(recipient.campaign_slug)
+    members = _get_group_members(group_id, headers) if group_id else []
+    if not members:
+        raise RuntimeError("No live FUB task-routing agent available")
+    return int(members[_get_rr_index(group_id, len(members))])
+
+
+def _process_fub_intent(intent_id: int) -> str:
+    """Execute one fenced intent. Ambiguous note/task outcomes are never auto-retried."""
+    attempt_id = _claim_fub_intent(intent_id)
+    if not attempt_id:
+        intent = db.session.get(GLFUBIntent, intent_id)
+        return intent.state if intent else "missing"
+    intent = db.session.get(GLFUBIntent, intent_id)
+    recipient = db.session.get(GLRecipient, intent.recipient_id) if intent else None
+    if not intent or not recipient:
+        _set_intent_state(intent_id, attempt_id, "error", "recipient missing")
+        return "error"
+
+    sending = False
+    try:
+        headers = _fub_headers()
+        person = _read_fub_person(recipient, headers)
+        if intent.kind == "tags":
+            tags = [tag for tag in (FUB_TAG, recipient.campaign_tag, "CRE GL QR Scan") if tag]
+            if not _set_intent_state(intent_id, attempt_id, "sending"):
+                return "lost_claim"
+            sending = True
+            response = http.put(
+                f"{FUB_BASE}/people/{recipient.fub_person_id}",
+                params={"mergeTags": "true"},
+                json={"tags": tags}, headers=headers, timeout=15,
+            )
+            if response.status_code not in (200, 201):
+                raise RuntimeError(f"FUB tag merge failed: {response.status_code}")
+        elif intent.kind == "note":
+            marker = _intent_marker(recipient, "note")
+            response = http.get(
+                f"{FUB_BASE}/notes",
+                params={"personId": recipient.fub_person_id, "limit": 100},
+                headers=headers, timeout=15,
+            )
+            if response.status_code != 200:
+                raise RuntimeError(f"FUB notes read failed: {response.status_code}")
+            if any(marker in (item.get("body") or "") for item in response.json().get("notes", [])):
+                _set_intent_state(intent_id, attempt_id, "completed")
+                return "completed"
+            body = (
+                f"{marker} Recipient scanned their individual Commercial Golden Letter QR code. "
+                f"Property: {recipient.property_address}. Campaign: {recipient.campaign_tag or recipient.campaign_slug}. "
+                "This is an intentional scan signal. DNC status does not exclude capture or agent follow-up."
+            )
+            if not _set_intent_state(intent_id, attempt_id, "sending"):
+                return "lost_claim"
+            sending = True
+            response = http.post(
+                f"{FUB_BASE}/notes",
+                json={"personId": int(recipient.fub_person_id), "body": body},
+                headers=headers, timeout=15,
+            )
+            if response.status_code not in (200, 201):
+                raise RuntimeError(f"FUB note create failed: {response.status_code}")
+        elif intent.kind == "task":
+            marker = _intent_marker(recipient, "task")
+            task_name = f"{marker} Call QR scanner: {recipient.property_address}"[:200]
+            response = http.get(
+                f"{FUB_BASE}/tasks",
+                params={"personId": recipient.fub_person_id, "limit": 100},
+                headers=headers, timeout=15,
+            )
+            if response.status_code != 200:
+                raise RuntimeError(f"FUB tasks read failed: {response.status_code}")
+            if any((item.get("name") or "") == task_name for item in response.json().get("tasks", [])):
+                _set_intent_state(intent_id, attempt_id, "completed")
+                return "completed"
+            target_agent = _task_target_for_recipient(recipient, headers)
+            from zoneinfo import ZoneInfo
+            due_date = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+            if not _set_intent_state(intent_id, attempt_id, "sending"):
+                return "lost_claim"
+            sending = True
+            response = http.post(
+                f"{FUB_BASE}/tasks",
+                json={
+                    "personId": int(recipient.fub_person_id),
+                    "name": task_name,
+                    "dueDate": due_date,
+                    "assignedUserId": target_agent,
+                },
+                headers=headers, timeout=15,
+            )
+            if response.status_code not in (200, 201):
+                raise RuntimeError(f"FUB task create failed: {response.status_code}")
+            recipient.assigned_user_id = target_agent
+        else:
+            raise RuntimeError(f"unsupported FUB intent kind: {intent.kind}")
+        _set_intent_state(intent_id, attempt_id, "completed")
+        return "completed"
+    except Exception as exc:
+        # Tag merges are idempotent. Note/task sends are acknowledgement-ambiguous
+        # and therefore require readback or human reconciliation, never blind retry.
+        state = "error" if intent.kind == "tags" or not sending else "unknown"
+        _set_intent_state(intent_id, attempt_id, state, str(exc))
+        log.exception("GL FUB intent failed intent_id=%s kind=%s", intent_id, intent.kind)
+        return state
+
+
+def _prepare_stale_intents(recipient_id: int) -> None:
+    cutoff = datetime.utcnow() - timedelta(seconds=120)
+    snapshots = GLFUBIntent.query.filter_by(recipient_id=recipient_id).filter(
+        GLFUBIntent.state.in_(["processing", "sending"]),
+        GLFUBIntent.claimed_at <= cutoff,
+    ).all()
+    for snapshot in snapshots:
+        next_state = "error" if snapshot.state == "processing" or snapshot.kind == "tags" else "unknown"
+        message = (
+            "stale local claim released for safe retry"
+            if next_state == "error"
+            else "provider outcome unknown after stale send claim"
+        )
+        GLFUBIntent.query.filter(
+            GLFUBIntent.id == snapshot.id,
+            GLFUBIntent.attempt_id == snapshot.attempt_id,
+            GLFUBIntent.state == snapshot.state,
+            GLFUBIntent.claimed_at <= cutoff,
+        ).update({
+            GLFUBIntent.state: next_state,
+            GLFUBIntent.last_error: message,
+        }, synchronize_session=False)
+    db.session.commit()
+
+
+def _rollup_recipient_sync(recipient_id: int) -> str:
+    recipient = db.session.get(GLRecipient, recipient_id)
+    intents = GLFUBIntent.query.filter_by(recipient_id=recipient_id).all()
+    states = {intent.state for intent in intents}
+    if intents and states == {"completed"}:
+        status = "synced"
+        recipient.fub_synced_at = datetime.utcnow()
+        recipient.fub_sync_error = None
+    elif "unknown" in states:
+        status = "unknown"
+        recipient.fub_sync_error = "One or more FUB effects require readback reconciliation."
+    elif "error" in states:
+        status = "error"
+        recipient.fub_sync_error = "One or more FUB effects failed before confirmation."
+    else:
+        status = "pending"
+    recipient.fub_sync_status = status
+    db.session.commit()
+    return status
+
+
+def _activate_recipient_in_fub(recipient_id: int) -> str:
+    """Reserve and process uniquely keyed FUB effects without mutating contact ownership."""
+    recipient = db.session.get(GLRecipient, recipient_id)
+    if not recipient:
+        return "missing_recipient"
+    intents = _reserve_activation_intents(recipient)
+    _prepare_stale_intents(recipient_id)
+    for intent in intents:
+        refreshed = db.session.get(GLFUBIntent, intent.id)
+        if refreshed and refreshed.state in {"pending", "error"}:
+            _process_fub_intent(refreshed.id)
+    return _rollup_recipient_sync(recipient_id)
+
+
+def _normalize_submission(raw: dict, *, require_address: bool = False) -> tuple[dict | None, str | None]:
+    """Validate before normalization so truncation or Unicode cannot create a different contact."""
+    limits = {"name": 120, "phone": 40, "email": 254, "intent": 50, "address": 300}
+    raw_values = {key: str(raw.get(key) or "") for key in limits}
+    for key, limit in limits.items():
+        if len(raw_values[key]) > limit:
+            return None, f"{key} is too long"
+    values = {key: value.strip() for key, value in raw_values.items()}
+    allowed_intents = {"property_evaluation", "considering_selling", "considering_leasing", "question"}
+    if values["intent"] not in allowed_intents:
+        return None, "invalid intent"
+    if require_address and not values["address"]:
+        return None, "address is required"
+    if values["email"]:
+        if not values["email"].isascii():
+            return None, "email must use ASCII characters"
+        local_part, domain = values["email"].rsplit("@", 1) if values["email"].count("@") == 1 else ("", "")
+        labels = domain.split(".")
+        valid_local = 1 <= len(local_part) <= 64 and not local_part.startswith(".") and not local_part.endswith(".") and ".." not in local_part and bool(
+            re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+", local_part)
+        )
+        valid_domain = len(domain) <= 253 and len(labels) >= 2 and all(
+            1 <= len(label) <= 63 and bool(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label))
+            for label in labels
+        )
+        if not valid_local or not valid_domain:
+            return None, "invalid email"
+        values["email"] = values["email"].lower()
+    if values["phone"]:
+        match = re.fullmatch(r"(\+?[0-9(). -]+?)(?:\s?[xX]\s?([0-9]{1,6}))?", values["phone"])
+        if not match:
+            return None, "invalid phone"
+        main_digits = "".join(character for character in match.group(1) if character.isdigit())
+        if not 7 <= len(main_digits) <= 15:
+            return None, "invalid phone"
+    return values, None
+
+
+def _submission_payload_hash(values: dict) -> str:
+    return hashlib.sha256(
+        json.dumps(values, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _prepare_stale_form_event(event_id: int) -> None:
+    cutoff = datetime.utcnow() - timedelta(seconds=120)
+    event = db.session.get(GLScan, event_id)
+    if (
+        not event
+        or event.fub_status not in {"processing", "sending_contact", "sending_note"}
+        or not event.fub_claimed_at
+        or event.fub_claimed_at > cutoff
+    ):
+        return
+    ambiguous_send = event.fub_status == "sending_note" or (
+        event.fub_status == "sending_contact" and event.recipient_id is None
+    )
+    next_status = "unknown" if ambiguous_send else "retryable_error"
+    GLScan.query.filter(
+        GLScan.id == event_id,
+        GLScan.fub_attempt_id == event.fub_attempt_id,
+        GLScan.fub_status == event.fub_status,
+        GLScan.fub_claimed_at <= cutoff,
+    ).update({GLScan.fub_status: next_status}, synchronize_session=False)
+    db.session.commit()
+
+
+def _claim_form_event(event_id: int) -> str | None:
+    _prepare_stale_form_event(event_id)
+    attempt_id = str(uuid.uuid4())
+    claimed = GLScan.query.filter(
+        GLScan.id == event_id,
+        GLScan.fub_status.in_(["pending", "retryable_error"]),
+    ).update({
+        GLScan.fub_status: "processing",
+        GLScan.fub_attempt_id: attempt_id,
+        GLScan.fub_claimed_at: datetime.utcnow(),
+    }, synchronize_session=False)
+    db.session.commit()
+    return attempt_id if claimed == 1 else None
+
+
+def _set_form_event_status(
+    event_id: int, attempt_id: str, status: str, fub_id: str | None = None
+) -> bool:
+    values = {GLScan.fub_status: status}
+    if fub_id:
+        values[GLScan.fub_id] = str(fub_id)
+    updated = GLScan.query.filter_by(id=event_id, fub_attempt_id=attempt_id).update(
+        values, synchronize_session=False
+    )
+    db.session.commit()
+    return updated == 1
+
+
+def _complete_recipient_submission_in_fub(
+    recipient_id: int, *, form_event_id: int, name: str = "", phone: str = "",
+    email: str = "", intent: str = ""
+) -> str:
+    """Apply one locally reserved form effect; exact replays never create a second provider effect."""
+    recipient = db.session.get(GLRecipient, recipient_id)
+    if not recipient:
+        return "missing_recipient"
+    attempt_id = _claim_form_event(form_event_id)
+    if not attempt_id:
+        event = db.session.get(GLScan, form_event_id)
+        return event.fub_status if event else "missing_form_event"
+    _activate_recipient_in_fub(recipient_id)
+    marker = f"[CRE-GL-SUBMIT:{recipient.campaign_slug}:{recipient.property_id}]"
+    phase = "before_contact_write"
+    try:
+        headers = _fub_headers()
+        person = _read_fub_person(recipient, headers)
+        update = {
+            "tags": [tag for tag in (
+                FUB_TAG, recipient.campaign_tag, "CRE GL QR Scan", "CRE GL Full Submission"
+            ) if tag]
+        }
+        if phone:
+            update["phones"] = [{"value": phone, "type": "mobile"}]
+        if email:
+            update["emails"] = [{"value": email, "type": "personal"}]
+        if not _set_form_event_status(
+            form_event_id, attempt_id, "sending_contact", recipient.fub_person_id
+        ):
+            return "lost_claim"
+        phase = "contact_write"
+        response = http.put(
+            f"{FUB_BASE}/people/{recipient.fub_person_id}",
+            params={"mergeTags": "true", "mergeFields": "true"},
+            json=update, headers=headers, timeout=15,
+        )
+        if response.status_code not in (200, 201):
+            raise RuntimeError(f"FUB submission merge failed: {response.status_code}")
+        if not _set_form_event_status(
+            form_event_id, attempt_id, "contact_synced", recipient.fub_person_id
+        ):
+            return "lost_claim"
+        phase = "before_note_write"
+
+        response = http.get(
+            f"{FUB_BASE}/notes",
+            params={"personId": recipient.fub_person_id, "limit": 100},
+            headers=headers, timeout=15,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"FUB notes read failed: {response.status_code}")
+        if not any(marker in (item.get("body") or "") for item in response.json().get("notes", [])):
+            body = (
+                f"{marker} Completed the recipient-specific property evaluation form. "
+                f"Property: {recipient.property_address}. Intent: {intent}. "
+                f"Submitted name: {name or 'not provided'}. Phone provided: {'yes' if phone else 'no'}. "
+                f"Email provided: {'yes' if email else 'no'}."
+            )
+            if not _set_form_event_status(
+                form_event_id, attempt_id, "sending_note", recipient.fub_person_id
+            ):
+                return "lost_claim"
+            phase = "note_write"
+            response = http.post(
+                f"{FUB_BASE}/notes",
+                json={"personId": int(recipient.fub_person_id), "body": body},
+                headers=headers, timeout=15,
+            )
+            if response.status_code not in (200, 201):
+                raise RuntimeError(f"FUB submission note failed: {response.status_code}")
+        _set_form_event_status(
+            form_event_id, attempt_id, "synced", recipient.fub_person_id
+        )
+        return "synced"
+    except Exception as exc:
+        status = "unknown" if phase == "note_write" else "retryable_error"
+        _set_form_event_status(
+            form_event_id, attempt_id, status, recipient.fub_person_id
+        )
+        log.exception("GL recipient form sync failed recipient_id=%s phase=%s", recipient_id, phase)
+        return status
+
+
+def _recipient_for_token(token: str):
+    if not token or len(token) != 43 or not all(c.isalnum() or c in "-_" for c in token):
+        return None
+    return GLRecipient.query.filter_by(token_digest=token_digest(token), status="ready").first()
 
 
 def _make_qr(slug: str) -> bytes:
@@ -776,56 +1223,300 @@ def _make_qr(slug: str) -> bytes:
 
 # ── Routes ─────────────────────────────────────────────────────────────────────
 
+@bp.route("/r/<token>")
+def recipient_landing(token):
+    """Render an opaque recipient-specific landing page without counting a preview GET."""
+    recipient = _recipient_for_token(token)
+    if not recipient:
+        abort(404)
+    phone, phone_raw, city, vertical = _lookup(recipient.campaign_slug)
+    response = render_template(
+        "gl_landing.html",
+        slug=recipient.campaign_slug, city=city, vertical=vertical,
+        phone=phone, phone_raw=phone_raw,
+        maps_key="",
+        recipient_mode=True,
+        prefill_address=recipient.property_address,
+        form_action=f"/gl/r/{token}/submit",
+        engagement_url=f"/gl/r/{token}/engage",
+        sms_url=f"/gl/r/{token}/sms",
+    )
+    from flask import make_response
+    result = make_response(response)
+    result.headers["Cache-Control"] = "private, no-store"
+    result.headers["Pragma"] = "no-cache"
+    result.headers["Referrer-Policy"] = "no-referrer"
+    result.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+    return result
+
+
+@bp.route("/r/<token>/engage", methods=["POST"])
+def recipient_engage(token):
+    """Count a browser-confirmed scan once per recipient browser session."""
+    recipient = _recipient_for_token(token)
+    if not recipient:
+        abort(404)
+    payload = request.get_json(silent=True) or {}
+    nonce = str(payload.get("session_nonce") or "")[:128]
+    if not nonce:
+        return jsonify({"error": "session_nonce required"}), 400
+    digest = session_digest(f"recipient:{recipient.id}", nonce)
+    existing = GLScan.query.filter_by(
+        recipient_id=recipient.id, event_type="scan", session_hash=digest
+    ).first()
+    if existing:
+        if existing.quality_status == "valid":
+            _activate_recipient_in_fub(recipient.id)
+        return "", 204
+
+    automated = is_automated_user_agent(request.headers.get("User-Agent", ""))
+    now = datetime.utcnow()
+    if not automated:
+        if recipient.first_engaged_at is None:
+            recipient.first_engaged_at = now
+        recipient.last_engaged_at = now
+    event = _log_event(
+        recipient.campaign_slug, recipient.city, recipient.vertical, "scan",
+        address=recipient.property_address, fub_id=recipient.fub_person_id,
+        recipient_id=recipient.id, session_hash=digest,
+        quality_status="excluded" if automated else "valid",
+        quality_reason="automated_request" if automated else "identified_recipient_scan",
+    )
+    if event and not automated:
+        _activate_recipient_in_fub(recipient.id)
+    return "", 204
+
+
+@bp.route("/r/<token>/sms", methods=["POST"])
+def recipient_sms_tap(token):
+    recipient = _recipient_for_token(token)
+    if not recipient:
+        abort(404)
+    automated = is_automated_user_agent(request.headers.get("User-Agent", ""))
+    _log_event(
+        recipient.campaign_slug, recipient.city, recipient.vertical, "sms_tap",
+        address=recipient.property_address, fub_id=recipient.fub_person_id,
+        recipient_id=recipient.id,
+        quality_status="excluded" if automated else "valid",
+        quality_reason="automated_request" if automated else "identified_recipient_sms_tap",
+    )
+    return "", 204
+
+
 @bp.route("/<slug>")
 def landing(slug):
     phone, phone_raw, city, vertical = _lookup(slug)
-    _log_event(slug, city, vertical, event_type="scan")
-    maps_key = os.environ.get("GOOGLE_MAPS_API_KEY", "")
     return render_template(
         "gl_landing.html",
         slug=slug, city=city, vertical=vertical,
         phone=phone, phone_raw=phone_raw,
-        maps_key=maps_key,
+        maps_key=os.environ.get("GOOGLE_MAPS_API_KEY", ""),
+        recipient_mode=False,
+        prefill_address="",
+        form_action=f"/gl/{slug}/submit",
+        engagement_url=f"/gl/{slug}/engage",
+        sms_url=f"/gl/{slug}/sms",
     )
 
 
-@bp.route("/<slug>/sms")
-def sms_tap(slug):
-    """Logs when someone taps the SMS button (JS beacon endpoint)."""
-    phone, phone_raw, city, vertical = _lookup(slug)
-    _log_event(slug, city, vertical, event_type="sms_tap")
+@bp.route("/<slug>/engage", methods=["POST"])
+def generic_engage(slug):
+    """Replace raw GET counting with a browser-confirmed, session-deduped event."""
+    _, _, city, vertical = _lookup(slug)
+    payload = request.get_json(silent=True) or {}
+    nonce = str(payload.get("session_nonce") or "")[:128]
+    if not nonce:
+        return jsonify({"error": "session_nonce required"}), 400
+    digest = session_digest(f"generic:{slug}", nonce)
+    if GLScan.query.filter_by(slug=slug, event_type="scan", session_hash=digest).first():
+        return "", 204
+    automated = is_automated_user_agent(request.headers.get("User-Agent", ""))
+    _log_event(
+        slug, city, vertical, "scan", session_hash=digest,
+        quality_status="excluded" if automated else "valid",
+        quality_reason="automated_request" if automated else "browser_confirmed_generic_scan",
+    )
     return "", 204
+
+
+@bp.route("/<slug>/sms", methods=["POST"])
+def sms_tap(slug):
+    """Logs a browser-initiated SMS tap."""
+    phone, phone_raw, city, vertical = _lookup(slug)
+    automated = is_automated_user_agent(request.headers.get("User-Agent", ""))
+    _log_event(
+        slug, city, vertical, event_type="sms_tap",
+        quality_status="excluded" if automated else "valid",
+        quality_reason="automated_request" if automated else "browser_sms_tap",
+    )
+    return "", 204
+
+
+@bp.route("/r/<token>/submit", methods=["POST"])
+def recipient_submit(token):
+    """Reserve one form effect before FUB mutation and reject changed replay payloads."""
+    recipient = _recipient_for_token(token)
+    if not recipient:
+        abort(404)
+    values, validation_error = _normalize_submission({
+        "name": request.form.get("name", ""),
+        "phone": request.form.get("phone", ""),
+        "email": request.form.get("email", ""),
+        "intent": request.form.get("intent", "property_evaluation"),
+        "address": recipient.property_address,
+    })
+    if validation_error:
+        return jsonify({"error": validation_error}), 400
+    raw_nonce = request.form.get("session_nonce", "")
+    if len(raw_nonce) > 128:
+        return jsonify({"error": "session nonce is too long"}), 400
+    nonce = raw_nonce.strip()
+    if not nonce:
+        return jsonify({"error": "browser session required"}), 400
+    scan_digest = session_digest(f"recipient:{recipient.id}", nonce)
+    valid_scan = GLScan.query.filter_by(
+        recipient_id=recipient.id,
+        event_type="scan",
+        session_hash=scan_digest,
+        quality_status="valid",
+    ).filter(GLScan.reviewed_at.isnot(None)).first()
+    if not valid_scan:
+        return jsonify({"error": "verified scan required"}), 400
+
+    digest = session_digest(f"recipient-form:{recipient.id}", nonce)
+    payload_hash = _submission_payload_hash(values)
+    existing = GLScan.query.filter_by(
+        recipient_id=recipient.id, event_type="form_submit", session_hash=digest
+    ).first()
+    if existing:
+        if existing.payload_hash != payload_hash:
+            return jsonify({"error": "session payload conflict"}), 409
+        if existing.fub_status in {"pending", "retryable_error"}:
+            _complete_recipient_submission_in_fub(
+                recipient.id, form_event_id=existing.id,
+                name=values["name"], phone=values["phone"],
+                email=values["email"], intent=values["intent"],
+            )
+        return redirect(f"/gl/r/{token}?submitted=1")
+
+    event = _log_event(
+        recipient.campaign_slug, recipient.city, recipient.vertical, "form_submit",
+        name=values["name"] or None, phone=values["phone"] or None,
+        address=recipient.property_address,
+        fub_id=recipient.fub_person_id, fub_status="pending",
+        recipient_id=recipient.id, session_hash=digest, payload_hash=payload_hash,
+        quality_status="valid", quality_reason="identified_recipient_full_submission",
+    )
+    if not event:
+        existing = GLScan.query.filter_by(
+            recipient_id=recipient.id, event_type="form_submit", session_hash=digest
+        ).first()
+        if not existing or existing.payload_hash != payload_hash:
+            return jsonify({"error": "session payload conflict"}), 409
+        return redirect(f"/gl/r/{token}?submitted=1")
+    _complete_recipient_submission_in_fub(
+        recipient.id, form_event_id=event.id,
+        name=values["name"], phone=values["phone"],
+        email=values["email"], intent=values["intent"],
+    )
+    return redirect(f"/gl/r/{token}?submitted=1")
 
 
 @bp.route("/<slug>/submit", methods=["POST"])
 def submit(slug):
-    name     = request.form.get("name", "").strip()
-    phone    = request.form.get("phone", "").strip()
-    address  = request.form.get("address", "").strip()
-    city     = request.form.get("city", slug.split("-")[0].title())
-    vertical = request.form.get("vertical", "Commercial")
+    _, _, city, vertical = _lookup(slug)
+    values, validation_error = _normalize_submission({
+        "name": request.form.get("name", ""),
+        "phone": request.form.get("phone", ""),
+        "email": request.form.get("email", ""),
+        "intent": request.form.get("intent", "property_evaluation"),
+        "address": request.form.get("address", ""),
+    }, require_address=True)
+    if validation_error:
+        return jsonify({"error": validation_error}), 400
+    raw_nonce = request.form.get("session_nonce", "")
+    if len(raw_nonce) > 128:
+        return jsonify({"error": "session nonce is too long"}), 400
+    nonce = raw_nonce.strip()
+    payload_hash = _submission_payload_hash(values)
+    form_digest = session_digest(f"generic-form:{slug}", nonce or payload_hash)
+    automated = is_automated_user_agent(request.headers.get("User-Agent", ""))
+    scan_digest = session_digest(f"generic:{slug}", nonce) if nonce else None
+    valid_scan = None
+    if scan_digest:
+        valid_scan = GLScan.query.filter_by(
+            slug=slug, event_type="scan", session_hash=scan_digest, quality_status="valid"
+        ).filter(GLScan.reviewed_at.isnot(None)).first()
 
-    # Guard: address is required — never write a blank record
-    if not address:
-        log.warning(f"[GL SUBMIT] {slug} — blank address submitted, ignoring")
-        return redirect(f"/gl/{slug}")
+    existing = GLScan.query.filter_by(
+        slug=slug, event_type="form_submit", session_hash=form_digest
+    ).first()
+    if existing and existing.payload_hash != payload_hash:
+        return jsonify({"error": "session payload conflict"}), 409
 
-    # ── Pre-enrich via BatchData BEFORE FUB (same as resi GL2 pipeline) ──────
-    enriched = _batchdata_enrich(address)
-    if enriched:
-        # Use BatchData data if form didn't have it
-        name  = name  or enriched.get("name", "")
-        phone = phone or (enriched.get("phones") or [""])[0]
+    if automated or not valid_scan:
+        if not existing:
+            _log_event(
+                slug, city, vertical, event_type="form_submit",
+                name=values["name"] or None, phone=values["phone"] or None,
+                address=values["address"], fub_status="excluded",
+                session_hash=form_digest, payload_hash=payload_hash,
+                quality_status="excluded",
+                quality_reason="automated_request" if automated else "form_without_browser_engagement",
+            )
+        return jsonify({"error": "verified browser engagement required"}), 400
 
-    # Push to FUB (pass skip_trace_result so note + tags are applied correctly)
-    fub_id, fub_status = _fub_push(name, phone, address, slug, city, vertical,
-                                   skip_trace_result=enriched)
+    event = existing
+    if event and event.fub_status not in {"pending", "retryable_error"}:
+        return redirect(f"/gl/{slug}?submitted=1")
+    if not event:
+        event = _log_event(
+            slug, city, vertical, event_type="form_submit",
+            name=values["name"] or None, phone=values["phone"] or None,
+            address=values["address"], fub_status="pending",
+            session_hash=form_digest, payload_hash=payload_hash,
+            quality_status="valid", quality_reason="browser_confirmed_generic_submission",
+        )
+        if not event:
+            winner = GLScan.query.filter_by(
+                slug=slug, event_type="form_submit", session_hash=form_digest
+            ).first()
+            if not winner or winner.payload_hash != payload_hash:
+                return jsonify({"error": "session payload conflict"}), 409
+            if winner.fub_status not in {"pending", "retryable_error"}:
+                return redirect(f"/gl/{slug}?submitted=1")
+            event = winner
 
-    _log_event(slug, city, vertical, event_type="form_submit",
-               name=name, phone=phone, address=address,
-               fub_id=fub_id, fub_status=fub_status)
+    event_id = event.id
+    attempt_id = _claim_form_event(event_id)
+    if not attempt_id:
+        return redirect(f"/gl/{slug}?submitted=1")
+    try:
+        enriched = _batchdata_enrich(values["address"])
+        name = values["name"] or (enriched or {}).get("name", "")
+        phone = values["phone"] or ((enriched or {}).get("phones") or [""])[0]
+        if not _set_form_event_status(event_id, attempt_id, "sending_contact"):
+            return jsonify({"error": "submission claim lost"}), 409
+        fub_id, fub_status = _fub_push(
+            name, phone, values["address"], slug, city, vertical,
+            skip_trace_result=enriched,
+        )
+        if not fub_id or fub_status in {"error", "update_failed", "group_unavailable", "no_key"}:
+            raise RuntimeError(f"generic FUB push not confirmed: {fub_status}")
+        event = db.session.get(GLScan, event_id)
+        if event and event.fub_attempt_id == attempt_id:
+            event.name = name or None
+            event.phone = phone or None
+            event.fub_id = str(fub_id) if fub_id else None
+            event.fub_status = fub_status
+            db.session.commit()
+    except Exception:
+        db.session.rollback()
+        _set_form_event_status(event_id, attempt_id, "unknown")
+        log.exception("Generic GL form provider outcome unknown slug=%s", slug)
+        return jsonify({"error": "submission captured; provider confirmation pending"}), 503
 
-    log.info(f"[GL SUBMIT] {slug} | {name} | {phone} | {address} | fub={fub_id}/{fub_status}")
+    log.info("[GL SUBMIT] %s | fub=%s/%s", slug, fub_id, fub_status)
     return redirect(f"/gl/{slug}?submitted=1")
 
 
@@ -950,6 +1641,9 @@ def dashboard():
             GLScan.slug, GLScan.event_type,
             func.count(GLScan.id).label('cnt'),
             func.min(GLScan.created_at).label('first_seen')
+        ).filter(
+            GLScan.quality_status == "valid",
+            GLScan.reviewed_at.isnot(None),
         )
         if dt_from: q = q.filter(GLScan.created_at >= dt_from)
         if dt_to:   q = q.filter(GLScan.created_at <= dt_to)
@@ -1045,6 +1739,10 @@ def dashboard_data():
     try:
         rows = (db.session.query(GLScan.slug, GLScan.event_type,
                                  func.count(GLScan.id).label('cnt'))
+                .filter(
+                    GLScan.quality_status == "valid",
+                    GLScan.reviewed_at.isnot(None),
+                )
                 .group_by(GLScan.slug, GLScan.event_type).all())
         stats = {}
         for slug, event_type, cnt in rows:
@@ -1169,18 +1867,12 @@ def webhook_fub():
         parts = slug.split("-", 1)
         city = "Bryan Mid-Michigan (city unknown)" if slug == "bryan-mid-michigan-industrial" else (parts[0].title() if parts else "Unknown")
         vertical = "Industrial" if slug == "bryan-mid-michigan-industrial" else (parts[1].replace("-", " ").title() if len(parts) > 1 else "Commercial")
-        try:
-            row = GLScan(
-                slug=slug, city=city, vertical=vertical,
-                event_type="sms_inbound_routed",
-                fub_id=str(person_id), fub_status=fub_status,
-                ip=request.remote_addr,
-                user_agent=request.headers.get("User-Agent", "")[:300],
-            )
-            db.session.add(row)
-            db.session.commit()
-        except Exception as db_err:
-            log.error(f"GL webhook: DB log failed: {db_err}")
+        _log_event(
+            slug, city, vertical,
+            event_type="sms_inbound_routed",
+            fub_id=str(person_id), fub_status=fub_status,
+            quality_status="valid", quality_reason="source_event",
+        )
 
         log.info(f"GL webhook: done — personId={person_id} slug={slug} status={fub_status}")
         return jsonify({"status": "ok"}), 200
@@ -1249,7 +1941,62 @@ def gl_analytics():
         GLScan.vertical,
         GLScan.event_type,
         func.count(GLScan.id).label("cnt")
-    ).group_by(GLScan.slug, GLScan.city, GLScan.vertical, GLScan.event_type).all()
+    ).filter(
+        GLScan.quality_status == "valid",
+        GLScan.reviewed_at.isnot(None),
+    ).group_by(
+        GLScan.slug, GLScan.city, GLScan.vertical, GLScan.event_type
+    ).all()
+    raw_event_count = GLScan.query.count()
+    valid_event_count = GLScan.query.filter(
+        GLScan.quality_status == "valid",
+        GLScan.reviewed_at.isnot(None),
+    ).count()
+    excluded_event_count = GLScan.query.filter_by(quality_status="excluded").count()
+    reason_labels = {
+        "automated_request": "Automated previews and probes",
+        "prelaunch_qa": "Prelaunch and internal QA",
+        "prelaunch_test_before_mail_date": "Prelaunch and internal QA",
+        "post_submit_redirect": "Post-submit redirects",
+        "duplicate_form_submission": "Duplicate form submissions",
+        "missing_campaign": "Missing campaign attribution",
+    }
+    excluded_reason_counts = [
+        {
+            "reason": reason,
+            "label": reason_labels.get(reason, reason.replace("_", " ").title()),
+            "count": count,
+        }
+        for reason, count in (
+            db.session.query(GLScan.quality_reason, func.count(GLScan.id))
+            .filter(GLScan.quality_status == "excluded")
+            .group_by(GLScan.quality_reason)
+            .order_by(func.count(GLScan.id).desc())
+            .all()
+        )
+    ]
+    identified_recipient_count = db.session.query(
+        func.count(func.distinct(GLScan.recipient_id))
+    ).filter(
+        GLScan.quality_status == "valid",
+        GLScan.reviewed_at.isnot(None),
+        GLScan.event_type == "scan",
+        GLScan.recipient_id.isnot(None),
+    ).scalar() or 0
+    fub_activated_count = GLRecipient.query.filter_by(fub_sync_status="synced").count()
+    recipient_sync_error_count = GLRecipient.query.filter(
+        GLRecipient.fub_sync_status.in_(["error", "unknown"])
+    ).count()
+    form_sync_error_count = GLScan.query.filter(
+        GLScan.event_type == "form_submit",
+        GLScan.quality_status == "valid",
+        GLScan.reviewed_at.isnot(None),
+        GLScan.fub_status.in_([
+            "pending", "processing", "sending_contact", "sending_note",
+            "retryable_error", "unknown",
+        ]),
+    ).count()
+    fub_sync_error_count = recipient_sync_error_count + form_sync_error_count
 
     # ── Letter counts per slug (from gl_scans meta — we store them at merge time)
     # Build slug → event → count map
@@ -1507,6 +2254,8 @@ def gl_analytics():
             SELECT s.slug, MIN(s.created_at) AS first_scan
             FROM   gl_scans s
             WHERE  s.event_type = 'scan'
+              AND  s.quality_status = 'valid'
+              AND  s.reviewed_at IS NOT NULL
             GROUP  BY s.slug
         """)).fetchall()
         for _sr in _scan_rows:
@@ -1697,7 +2446,11 @@ def gl_analytics():
     # ── Weekly trend (last 8 weeks), DB-portable and source-local ─────────────
     from datetime import timedelta as _timedelta
     cutoff = datetime.utcnow() - _timedelta(weeks=8)
-    weekly_events = GLScan.query.filter(GLScan.created_at >= cutoff).all()
+    weekly_events = GLScan.query.filter(
+        GLScan.created_at >= cutoff,
+        GLScan.quality_status == "valid",
+        GLScan.reviewed_at.isnot(None),
+    ).all()
     weekly_map = defaultdict(lambda: {"scan": 0, "form_submit": 0, "sms_tap": 0})
     for event in weekly_events:
         if event.event_type not in weekly_map["_"]:
@@ -1725,6 +2478,13 @@ def gl_analytics():
         total_texts=total_texts,
         total_responses=total_responses,
         total_emails=total_emails,
+        raw_event_count=raw_event_count,
+        valid_event_count=valid_event_count,
+        excluded_event_count=excluded_event_count,
+        excluded_reason_counts=excluded_reason_counts,
+        identified_recipient_count=identified_recipient_count,
+        fub_activated_count=fub_activated_count,
+        fub_sync_error_count=fub_sync_error_count,
         division_name="Commercial",
         year=year,
         mailing=commercial_mailing,
@@ -1766,7 +2526,11 @@ def gl_analytics_detail():
         # of landing-page interaction — no FUB API round-trip needed.
         from app.models import GLScan
         et = "scan" if event_type == "scans" else "form_submit"
-        q = GLScan.query.filter(GLScan.event_type == et)
+        q = GLScan.query.filter(
+            GLScan.event_type == et,
+            GLScan.quality_status == "valid",
+            GLScan.reviewed_at.isnot(None),
+        )
         if slug_filter:
             q = q.filter(GLScan.slug == slug_filter)
         rows_s = q.order_by(GLScan.created_at.desc()).limit(300).all()
@@ -1852,6 +2616,8 @@ def gl_analytics_detail():
                 SELECT s.slug, MIN(s.created_at) AS first_scan
                 FROM   gl_scans s
                 WHERE  s.event_type = 'scan'
+                  AND  s.quality_status = 'valid'
+                  AND  s.reviewed_at IS NOT NULL
                 GROUP  BY s.slug
             """)).fetchall()
             for _sr in _scan_rows_d:

@@ -348,7 +348,7 @@ def home():
     month_gci    = mtd_closed_gci()
     month_volume = closed_volume_sum_base(mtd_start, mtd_end)
 
-    # ── Pending / Pre-Signed: same year_filter as MyBusiness ─────────────────
+    # ── Current pending is independent of selected closing year ─────────────
     def mb_year_filter():
         """Identical year resolution used by /my-business — all three anchors."""
         return or_(
@@ -361,18 +361,14 @@ def home():
     def pending_count_q(division_filter=None):
         q = Transaction.query.filter(
             Transaction.archived == False,
-            Transaction.status == 'Pending',
-            Transaction.projected_close_date.isnot(None),
-            extract('year', Transaction.projected_close_date) == year,
+            _current_pending_filter(),
         )
         return _div_filter(q, division_filter).count()
 
     def pending_gci_q(division_filter=None):
         q = db.session.query(func.sum(company_revenue_expression(Transaction))).filter(
             Transaction.archived == False,
-            Transaction.status == 'Pending',
-            Transaction.projected_close_date.isnot(None),
-            extract('year', Transaction.projected_close_date) == year,
+            _current_pending_filter(),
         )
         return float(_div_filter(q, division_filter).scalar() or 0)
 
@@ -912,11 +908,7 @@ def luxury_drill():
                      extract('year', Transaction.signed_date) == year),
             ))
     elif drill_type == 'pending':
-        query = query.filter(
-            Transaction.status == 'Pending',
-            Transaction.projected_close_date.isnot(None),
-            extract('year', Transaction.projected_close_date) == year,
-        )
+        query = query.filter(_current_pending_filter())
     elif drill_type in ('listings', 'buyers'):
         query = query.filter(
             Transaction.transaction_type == ('Listing' if drill_type == 'listings' else 'Buyer'),
@@ -988,7 +980,7 @@ def luxury_drill():
         'presigned': 'Luxury Pre-Signed Pipeline',
     }
     scope_label = 'Current' if drill_type in {
-        'active_listings', 'active_buyers', 'presigned'
+        'active_listings', 'active_buyers', 'presigned', 'pending'
     } else str(year)
     return jsonify({
         'surface': surface,
@@ -1004,32 +996,9 @@ def luxury_drill():
 
 # ─── MY BUSINESS ────────────────────────────────────────────────────────────
 
-def _mb_pending_year_match(year):
-    """Match Pending rows even when no projected close date is entered yet."""
-    return and_(
-        Transaction.status == 'Pending',
-        or_(
-            and_(
-                Transaction.projected_close_date.isnot(None),
-                extract('year', Transaction.projected_close_date) == year,
-            ),
-            and_(
-                Transaction.projected_close_date.is_(None),
-                or_(
-                    Transaction.year == year,
-                    and_(
-                        Transaction.year.is_(None),
-                        extract('year', Transaction.signed_date) == year,
-                    ),
-                    and_(
-                        Transaction.year.is_(None),
-                        Transaction.signed_date.is_(None),
-                        extract('year', Transaction.close_date) == year,
-                    ),
-                ),
-            ),
-        ),
-    )
+def _current_pending_filter():
+    """Current under-contract inventory; callers retain archive, owner and segment scopes."""
+    return Transaction.status == 'Pending'
 
 
 def _mb_query(year, month_filter, date_from, date_to, agent_id, status_filter,
@@ -1050,12 +1019,10 @@ def _mb_query(year, month_filter, date_from, date_to, agent_id, status_filter,
         .filter(Transaction.archived == False)
 
     if not all_years:
-        # Pending uses projected_close_date year — not the year column — so that deals
-        # originally signed in a prior year but projected to close this year are included.
-        # Closed / all other statuses continue to use the year column (same as before).
+        # Current Pending is not a closing-year cohort; other statuses remain year-scoped.
         query = query.filter(
             or_(
-                _mb_pending_year_match(year),
+                _current_pending_filter(),
                 and_(Transaction.status != 'Pending',
                      or_(
                          Transaction.year == year,
@@ -1645,7 +1612,7 @@ def my_business():
             Transaction.transaction_type == 'Buyer',
             Transaction.status == 'Active').count(),
         'pending': _summary_base.filter(
-            _mb_pending_year_match(year)).count(),
+            _current_pending_filter()).count(),
         'closed': _summary_base.filter(
             Transaction.status == 'Closed', _year_match).count(),
         'pipeline': _summary_base.filter(
@@ -1821,12 +1788,53 @@ def add_transaction():
                     .distinct().order_by(Transaction.lead_source).all()]
     return render_template('main/transaction_form.html', agents=agents, statuses=statuses, lead_sources=lead_sources, t=None)
 
+def _set_listing_certification(t, certified):
+    """Caller holds the row lock; audit and state commit atomically or fail together."""
+    if not current_user.is_admin:
+        abort(403)
+    if not t.is_certifiable_listing:
+        abort(400, description='TDG Certified applies only to listings.')
+    if bool(t.tdg_certified) == certified:
+        return
+    now = datetime.utcnow()
+    # Do not use best-effort log_change: certification must never lose its audit.
+    db.session.add(AuditLog(
+        table_name='transactions', record_id=t.id, field_name='tdg_certified',
+        old_value=str(bool(t.tdg_certified)), new_value=str(certified),
+        changed_by=current_user.email, changed_at=now,
+    ))
+    t.tdg_certified = certified
+    if certified:
+        t.tdg_certified_at = now
+        t.tdg_certified_by = current_user.email
+    t.updated_at = now
+
+
+@bp.route('/api/transaction/<int:tid>/certification', methods=['POST'])
+@login_required
+def set_listing_certification(tid):
+    if not current_user.is_admin:
+        abort(403)
+    data = request.get_json()
+    if not isinstance(data, dict) or set(data) != {'certified'} or type(data['certified']) is not bool:
+        abort(400, description='Supply only a certified boolean; date and actor are server-owned.')
+    t = Transaction.query.filter_by(id=tid).with_for_update().first_or_404()
+    _set_listing_certification(t, data['certified'])
+    db.session.commit()
+    return jsonify(ok=True)
+
+
 @bp.route('/my-business/edit/<int:tid>', methods=['GET', 'POST'])
 @login_required
 def edit_transaction(tid):
-    t = Transaction.query.get_or_404(tid)
+    t = Transaction.query.filter_by(id=tid).with_for_update().first_or_404() if request.method == 'POST' else Transaction.query.get_or_404(tid)
     if request.method == 'POST':
         f = request.form
+        certification_requested = any(key.startswith('tdg_certified') for key in f)
+        if certification_requested and not current_user.is_admin:
+            abort(403)
+        if any(key.startswith('tdg_certified') and key not in {'tdg_certified', 'tdg_certified_present'} for key in f):
+            abort(400, description='Certification date and actor are server-owned.')
         submitted_close_date = _parse_date(f.get('close_date'))
         missing_fields = _transaction_missing_required_fields(f, submitted_close_date)
         if missing_fields:
@@ -1861,6 +1869,13 @@ def edit_transaction(tid):
                     return redirect(url_for('main.edit_transaction', tid=tid))
             except (ValueError, TypeError):
                 pass  # Malformed date — let the save proceed rather than block it
+
+        if certification_requested:
+            if f.get('tdg_certified', '') not in ('', 'on'):
+                abort(400)
+            if f.get('transaction_type') not in ('Listing', 'CRE Listing'):
+                abort(400, description='Remove certification edits before changing listing type.')
+            _set_listing_certification(t, f.get('tdg_certified') == 'on')
 
         t.agent_id = int(f['agent_id'])
         t.transaction_type = f['transaction_type']
@@ -2260,20 +2275,29 @@ def delete_lead_gen(lid):
 
 # ─── LEADERBOARD ────────────────────────────────────────────────────────────
 
+# Keep former agents' historic My Business attribution; only exclude their
+# individual ranking rows. JetAI account offboarding does not change this roster.
+FORMER_AGENT_LEADERBOARD_IDS = frozenset({3, 17, 33, 105, 115})  # Laith, Chaise Hughes, Sarah, Austin Montgomery, Joanne
+
+
+def _ranking_agents():
+    return [a for a in Agent.query.filter_by(status='Active').order_by(Agent.name).all()
+            if _eligible_for_agent_dashboard(a) and a.id not in FORMER_AGENT_LEADERBOARD_IDS]
+
+
 def _build_leaderboard(year, statuses, segment='all', month=None):
     """Return ALL active agents ranked by agent GCI for given year and list of statuses.
     Agents with 0 are included. Deduplication is by agent_id (not free-text name).
     Optionally filter by canonical division segment and month."""
-    from app.models import Agent as AgentModel
-    active_agents = [a for a in AgentModel.query.filter_by(status='Active').order_by(AgentModel.name).all()
-                     if _eligible_for_agent_dashboard(a)]
+    active_agents = _ranking_agents()
 
     result = []
     for agent in active_agents:
         q = Transaction.query.filter(
             Transaction.archived == False,
-            Transaction.year == year,
-            Transaction.status.in_(statuses),
+            or_(and_(Transaction.status == 'Closed', Transaction.year == year)
+                if 'Closed' in statuses else db.false(),
+                _current_pending_filter() if 'Pending' in statuses else db.false()),
             db.or_(
                 Transaction.primary_agent_id == agent.id,
                 db.and_(
@@ -2284,7 +2308,7 @@ def _build_leaderboard(year, statuses, segment='all', month=None):
         )
         q = apply_segment_filter(q, segment)
         if month:
-            q = q.filter(Transaction.month == month)
+            q = q.filter(or_(_current_pending_filter(), Transaction.month == month))
         txns = q.all()
         gci    = float(sum((t.primary_agent_gci or 0) for t in txns))
         units  = len(txns)
@@ -2314,8 +2338,7 @@ def leaderboard():
     timeframe = request.args.get('timeframe', 'YTD')
     month = int(request.args.get('month', current_month()))
 
-    agents = [a for a in Agent.query.filter_by(status='Active').order_by(Agent.name).all()
-              if _eligible_for_agent_dashboard(a)]
+    agents = _ranking_agents()
 
     board = []
     for agent in agents:
@@ -2419,7 +2442,7 @@ def transaction_history(tid):
         'old':        e.old_value,
         'new':        e.new_value,
         'by':         e.changed_by,
-        'at':         e.changed_at.strftime('%m/%d/%Y %I:%M %p') if e.changed_at else '',
+        'at':         current_app.jinja_env.filters['to_et'](e.changed_at).strftime('%m/%d/%Y %I:%M %p %Z') if e.changed_at else '',
     } for e in entries])
 
 
@@ -2468,7 +2491,10 @@ def leaderboard_agent_deals():
     # Year filter
     try:
         yr = int(year)
-        filters.append(Transaction.year == yr)
+        filters.append(or_(
+            _current_pending_filter(),
+            and_(Transaction.status == 'Closed', Transaction.year == yr),
+        ))
     except ValueError:
         pass
     # Category filter
@@ -2621,7 +2647,7 @@ def ceo_summary():
 
     # Use the same year-matching logic as My Business so CEO Summary always agrees:
     # Closed/non-pending: year column OR (year IS NULL AND close_date year) OR (year IS NULL AND close_date IS NULL AND signed_date year)
-    # Pending: projected_close_date year (a deal signed last year can close this year)
+    # Current pending inventory is independent of the selected closing year.
     _year_col_filter = or_(
         Transaction.year == year,
         and_(Transaction.year == None, extract('year', Transaction.close_date) == year),
@@ -2634,9 +2660,7 @@ def ceo_summary():
     ).all()
     all_pending = Transaction.query.filter(
         Transaction.archived == False,
-        Transaction.status == 'Pending',
-        Transaction.projected_close_date.isnot(None),
-        extract('year', Transaction.projected_close_date) == year,
+        _current_pending_filter(),
     ).all()
 
     # Same-day cutoff for prior-year comparison
@@ -2672,7 +2696,7 @@ def ceo_summary():
         for m in range(1, 13):
             # Use close_date.month (not t.month) — t.month can be stale from import
             mc = [t for t in closed  if t.close_date and t.close_date.month == m]
-            mp = [t for t in pending if t.projected_close_date and t.projected_close_date.month == m]
+            mp = [t for t in pending if t.projected_close_date and t.projected_close_date.year == year and t.projected_close_date.month == m]
             monthly.append({
                 'month':          calendar.month_abbr[m],
                 'closed_gci':     round(sum(company_revenue(t) for t in mc), 2),
@@ -3357,7 +3381,9 @@ def scorecard(agent_id):
     lg['contact_to_appt'] = pct(lg['listing_set'] + lg['buyer_set'], lg['contacts'])
 
     # ── Pending (under-contract) actuals ─────────────────────────────────────
-    _pending_txns   = [t for t in pipeline_txns if t.status == 'Pending']
+    pending_q = Transaction.query.filter(txn_filter, Transaction.archived == False,
+                                         _current_pending_filter())
+    _pending_txns = apply_segment_filter(pending_q, division).all()
     pending_units   = len(_pending_txns)
     if division == 'Luxury':
         pending_volume = sum(
@@ -3442,7 +3468,8 @@ def scorecard(agent_id):
         """Share of annual total that historically closes AFTER the pending window
         (i.e. from _pending_end through Dec 31). Zero for a completed prior year."""
         total = sum(month_map.values())
-        if total <= 0 or year != today.year:
+        # A pending window ending next January leaves no current-year future.
+        if total <= 0 or year != today.year or _pending_end.year != year:
             return 0.0
         bm, bd = _pending_end.month, _pending_end.day
         if bm > 12:  # window spills past year-end → no remaining new production
@@ -3465,9 +3492,16 @@ def scorecard(agent_id):
         # Floor: never below what's already committed (Closed + Pending)
         return max(proj, ytd_val + pending_val)
 
-    proj_units  = round(_project(ytd_units,  w_pending_units,  _seas_units))
-    proj_volume = round(_project(ytd_volume, w_pending_volume, _seas_vol))
-    proj_income = round(_project(ytd_income, w_pending_income, _seas_gci))
+    # Forecasts are closing-year estimates, NOT the all-current Pending card.
+    forecast_pending = [t for t in _pending_txns if t.projected_close_date
+                        and t.projected_close_date.year == year]
+    proj_units  = round(_project(ytd_units, len(forecast_pending), _seas_units))
+    forecast_pending_volume = sum(
+        effective_luxury_price(t.status, t.sale_price, t.list_price)
+        if division == 'Luxury' else (t.sale_price or 0)
+        for t in forecast_pending)
+    proj_volume = round(_project(ytd_volume, forecast_pending_volume, _seas_vol))
+    proj_income = round(_project(ytd_income, sum(agent_income(t) for t in forecast_pending), _seas_gci))
     if division in ('Commercial', 'all'):
         comm_closed = [t for t in closed_txns if t.division == 'Commercial']
         comm_pending = [t for t in _pending_txns if t.division == 'Commercial'
@@ -3483,7 +3517,7 @@ def scorecard(agent_id):
         else:
             # Combined uses the residential seasonal curve plus committed CRE.
             res_closed = [t for t in closed_txns if t.division != 'Commercial']
-            res_pending = [t for t in _pending_txns if t.division != 'Commercial']
+            res_pending = [t for t in forecast_pending if t.division != 'Commercial']
             res_history = [t for t in _seas_rows if t.division != 'Commercial']
             def res_month_values(value):
                 months = {m: 0.0 for m in range(1, 13)}
@@ -3637,7 +3671,20 @@ def scorecard(agent_id):
 
     conversion_summary = _scorecard_conversion_summary(agent_id, year)
 
+    # Separate ISA-sourced cohort, not an addition to agent production totals.
+    # Jet Center agent 16 is Jair; FUB user 119 belongs to a different ID space.
+    isa_panel_visible = (agent.id == 16 and agent.name.strip().casefold() == 'jair lopez'
+                         and (agent.email or '').strip().casefold() == 'jair@thedeliagroup.com')
+    isa_panel = None
+    if isa_panel_visible:
+        from app import isa_scorecard
+        from datetime import datetime as _isa_datetime
+        from zoneinfo import ZoneInfo as _isa_zoneinfo
+        isa_panel = isa_scorecard.load_latest_snapshot(
+            db.session, _isa_datetime.now(_isa_zoneinfo('America/New_York')).date())
+
     rendered = render_template('main/scorecard.html',
+        isa_panel_visible=isa_panel_visible, isa_panel=isa_panel,
         agent=agent,
         year=year,
         month=month,
@@ -3802,13 +3849,13 @@ def scorecard_drill(agent_id):
     elif drill_type in ('pending', 'pipeline'):
         q = Transaction.query.filter(
             txn_filter,
-            Transaction.year == year,
             Transaction.archived == False,
         )
         if drill_type == 'pending':
-            q = q.filter(Transaction.status == 'Pending')
+            q = q.filter(_current_pending_filter())
         else:
             q = q.filter(
+                Transaction.year == year,
                 Transaction.status.notin_(SCORECARD_TERMINAL_STATUSES),
                 Transaction.status != 'Pending',
                 Transaction.transaction_type.in_([
