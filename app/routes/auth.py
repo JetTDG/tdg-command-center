@@ -8,6 +8,10 @@ import os
 bp = Blueprint('auth', __name__)
 oauth = OAuth()
 
+_SCORECARD_LANDING_EMAILS = frozenset({
+    "kristin@poweredbyinfinity.com",
+})
+
 # ── Role definitions ──────────────────────────────────────────────────────────
 # These accounts get role='admin' — they see everything, manage all agents, access Users page
 ADMIN_EMAILS = {
@@ -76,11 +80,18 @@ def init_oauth(app):
     )
 
 
+def _default_landing(user):
+    email = str(user.email or "").strip().lower()
+    if user.agent_id and (user.role == "agent" or email in _SCORECARD_LANDING_EMAILS):
+        return url_for("main.scorecard", agent_id=user.agent_id)
+    return url_for("main.home")
+
+
 @bp.route('/login', methods=['GET', 'POST'])
 def login():
     from flask import render_template
     if current_user.is_authenticated:
-        return redirect(url_for('main.home'))
+        return redirect(_default_landing(current_user))
     # Legacy username/password (kept for emergency admin access)
     if request.method == 'POST':
         username = request.form.get('username', '').strip()
@@ -89,7 +100,7 @@ def login():
         if user and user.check_password(password) and user.is_active:
             login_user(user, remember=True)
             next_page = request.args.get('next')
-            return redirect(next_page or url_for('main.home'))
+            return redirect(next_page or _default_landing(user))
         flash('Invalid username or password.', 'danger')
     return render_template('auth/login.html')
 
@@ -141,13 +152,12 @@ def google_callback():
     db.session.commit()
     login_user(user, remember=True)
 
-    # Role-based redirect: agents go to their own scorecard, admins go home
+    # Agents and approved admin-agents land on their own scorecard. Their role
+    # remains unchanged, so admin users keep the complete Jet Center navigation.
     next_page = request.args.get('next') or session.pop('next', None)
     if next_page:
         return redirect(next_page)
-    if role == 'agent' and user.agent_id:
-        return redirect(url_for('main.scorecard', agent_id=user.agent_id))
-    return redirect(url_for('main.home'))
+    return redirect(_default_landing(user))
 
 
 @bp.route('/logout')

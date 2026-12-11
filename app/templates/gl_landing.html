@@ -221,15 +221,44 @@
     <div class="right-panel">
       <p class="form-heading">Get Your Free Property Evaluation Now</p>
 
-      <form id="evalForm" method="POST" action="/gl/{{ slug }}/submit">
+      <form id="evalForm" method="POST" action="{{ form_action }}">
         <input type="hidden" name="city" value="{{ city }}" />
         <input type="hidden" name="vertical" value="{{ vertical }}" />
         <input type="hidden" name="slug" value="{{ slug }}" />
+        <input type="hidden" name="session_nonce" id="formSessionNonce" value="" />
         <div class="field address-field">
           <label>Property Address</label>
-          <input type="text" name="address" id="addressInput" placeholder="123 Main St, {{ city }}, MI" autocomplete="street-address" required />
+          <input type="text" name="address" id="addressInput"
+                 placeholder="123 Main St, {{ city }}, MI" autocomplete="street-address"
+                 value="{{ prefill_address|default('') }}" {% if recipient_mode %}readonly{% endif %} required />
         </div>
-        <button type="submit" id="submitBtn" class="cta-form" disabled style="opacity:.5;cursor:not-allowed;">Enter your address above →</button>
+        {% if recipient_mode %}
+        <div class="field">
+          <label>Your Name <span style="font-weight:500;color:#777;">(optional)</span></label>
+          <input type="text" name="name" autocomplete="name" maxlength="120" />
+        </div>
+        <div class="field">
+          <label>Best Phone <span style="font-weight:500;color:#777;">(optional)</span></label>
+          <input type="tel" name="phone" autocomplete="tel" maxlength="30" />
+        </div>
+        <div class="field">
+          <label>Email <span style="font-weight:500;color:#777;">(optional)</span></label>
+          <input type="email" name="email" autocomplete="email" maxlength="254" />
+        </div>
+        <div class="field">
+          <label>How can we help?</label>
+          <select name="intent" style="width:100%;padding:14px;border:1px solid #d8d8d8;border-radius:8px;font-size:15px;background:white;">
+            <option value="property_evaluation">I want a property evaluation</option>
+            <option value="considering_selling">I may consider selling</option>
+            <option value="considering_leasing">I may consider leasing</option>
+            <option value="question">I have a question</option>
+          </select>
+        </div>
+        {% endif %}
+        <button type="submit" id="submitBtn" class="cta-form"
+                {% if not recipient_mode %}disabled style="opacity:.5;cursor:not-allowed;"{% endif %}>
+          {% if recipient_mode %}Request My Property Evaluation →{% else %}Enter your address above →{% endif %}
+        </button>
       </form>
 
       <div class="or-row" style="margin-top:20px;">or text us directly</div>
@@ -310,10 +339,43 @@
       window.initAutocomplete = initAutocomplete;
     }
 
+    // ── Browser-confirmed engagement ───────────────────────────────────────────
+    // Server-side GETs and link-preview bots do not count. A real browser sends
+    // one opaque session nonce, which is deduped server-side.
+    var engagementUrl = {{ engagement_url|tojson }};
+    var storageKey = 'tdg-gl-engagement:' + window.location.pathname;
+    var sessionNonce = '';
+    try {
+      sessionNonce = window.sessionStorage.getItem(storageKey) || '';
+      if (!sessionNonce) {
+        sessionNonce = (window.crypto && window.crypto.randomUUID)
+          ? window.crypto.randomUUID()
+          : String(Date.now()) + '-' + Math.random().toString(36).slice(2);
+        window.sessionStorage.setItem(storageKey, sessionNonce);
+      }
+    } catch (e) {
+      sessionNonce = String(Date.now()) + '-' + Math.random().toString(36).slice(2);
+    }
+    document.getElementById('formSessionNonce').value = sessionNonce;
+    function sendEngagement() {
+      fetch(engagementUrl, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({session_nonce: sessionNonce}),
+        credentials: 'same-origin',
+        keepalive: true
+      }).catch(function(){});
+    }
+    window.setTimeout(sendEngagement, 600);
+    // Same nonce is deduped. This second attempt only matters if the first FUB
+    // synchronization hit a transient provider error.
+    window.setTimeout(sendEngagement, 15000);
+
     // ── SMS beacon ────────────────────────────────────────────────────────────
     document.querySelector('.cta-sms').addEventListener('click', function() {
-      var slug = window.location.pathname.split('/gl/')[1] || '';
-      fetch('/gl/' + slug + '/sms', {method:'GET', keepalive:true}).catch(function(){});
+      fetch({{ sms_url|tojson }}, {
+        method: 'POST', credentials: 'same-origin', keepalive: true
+      }).catch(function(){});
     });
   </script>
 

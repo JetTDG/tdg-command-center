@@ -1,0 +1,5 @@
+{% if t.tdg_certified_at %}
+<small class="d-block text-muted">{{ 'Certified' if t.tdg_certified else 'Last certified' }}:
+  {{ (t.tdg_certified_at|to_et).strftime('%m/%d/%Y %I:%M %p %Z') }}
+  by {{ t.tdg_certified_by }}</small>
+{% endif %}

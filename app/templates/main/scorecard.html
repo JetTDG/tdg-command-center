@@ -82,6 +82,11 @@
   .sc-accountability-primary { display:block; overflow:hidden; color:var(--tdg-text); font-size:.68rem; font-weight:700; text-decoration:none; text-overflow:ellipsis; white-space:nowrap; }
   .sc-accountability-meta { display:block; overflow:hidden; color:var(--tdg-muted); font-size:.59rem; text-overflow:ellipsis; white-space:nowrap; }
   .sc-accountability-empty { padding:.8rem .75rem; color:var(--tdg-muted); font-size:.65rem; }
+  .sc-isa-grid { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:.55rem; }
+  .sc-isa-metric { background:#f6f7f9; border:1px solid var(--tdg-border); border-radius:8px; padding:.65rem; }
+  .sc-isa-metric strong { display:block; font-size:1.25rem; }
+  .sc-isa-metric span { color:var(--tdg-muted); font-size:.66rem; }
+  @media(max-width:700px) { .sc-isa-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
   @media(max-width:900px) {
     .sc-section-head { display:block; }
     .sc-section-note { text-align:left; margin-top:.15rem; }
@@ -117,6 +122,35 @@
   <select name="division" class="form-select form-select-sm" style="width:auto;" onchange="this.form.submit()"><option value="all" {% if division == 'all' %}selected{% endif %}>Combined</option><option value="Residential" {% if division == 'Residential' %}selected{% endif %}>Residential</option><option value="Commercial" {% if division == 'Commercial' %}selected{% endif %}>Commercial</option><option value="Luxury" {% if division == 'Luxury' %}selected{% endif %}>Luxury</option></select>
 </form>
 
+{% if isa_panel_visible %}
+<section class="sc-section" id="scorecard-jair-isa">
+  <div class="sc-section-head"><div><div class="sc-section-kicker">ISA client pipeline</div><div class="sc-section-title">Jair ISA tagged clients</div></div><div class="sc-section-note">Separate from your agent-production totals</div></div>
+  {% if isa_panel %}
+  <div class="sc-surface">
+    <div class="text-muted small mb-2">{{ isa_panel.period }} · Updated {{ isa_panel.collected_at }} · {{ isa_panel.current_tagged_count }} currently tagged</div>
+    <div class="sc-isa-grid" aria-label="Tagged-client weekly milestones">
+      {% for key, label in [('handoffs_week','Assigned to agents'),('appointments_created_week','Calendar records created'),('offers_week','Linked offers'),('signed_week','Signed'),('pending_week','Went pending'),('closed_week','Closed')] %}
+      <div class="sc-isa-metric"><strong>{{ isa_panel.metrics[key] }}</strong><span>{{ label }}</span></div>
+      {% endfor %}
+    </div>
+    <div class="text-muted small mt-2">Weekly events for tagged clients. A receiving agent's deal is not added to Jair's personal production.</div>
+    {% if isa_panel.cohort_clients is not none %}
+    <details class="sc-detail-group mt-3"><summary>Tagged clients and processing stages</summary><div class="sc-detail-body table-responsive"><table class="table table-sm sc-table mb-0"><thead><tr><th>Client</th><th>Receiving agent</th><th>Handoff</th><th>Offer</th><th>Signed</th><th>Pending</th><th>Closed</th></tr></thead><tbody>
+      {% for row in isa_panel.cohort_clients %}<tr><td><a href="https://poweredbyinfinity.followupboss.com/2/people/view/{{ row.pid|int }}" target="_blank" rel="noopener">{{ row.name }}</a></td><td>{{ row.agent or '—' }}</td><td>{{ row.handoff or '—' }}</td><td>{{ row.offer or '—' }}</td><td>{{ row.signed or '—' }}</td><td>{{ row.pending or '—' }}</td><td>{{ row.closed or '—' }}</td></tr>{% endfor %}
+    </tbody></table></div></details>
+    {% else %}
+    <div class="text-muted small mt-3">Client-by-client processing detail unavailable for this snapshot.</div>
+    {% endif %}
+    {% if isa_panel.tagged_client_agent_assignments %}<details class="sc-detail-group mt-2"><summary>Agent handoffs this week</summary><div class="sc-detail-body table-responsive"><table class="table table-sm sc-table mb-0"><thead><tr><th>Client</th><th>Date</th><th>Receiving agent</th></tr></thead><tbody>{% for row in isa_panel.tagged_client_agent_assignments %}<tr><td>{{ row.name }}</td><td>{{ row.date }}</td><td>{{ row.agent }}</td></tr>{% endfor %}</tbody></table></div></details>{% endif %}
+    {% if isa_panel.linked_appointment_created_records %}<details class="sc-detail-group mt-2"><summary>Person-linked calendar records created this week</summary><div class="sc-detail-body table-responsive"><table class="table table-sm sc-table mb-0"><thead><tr><th>Client</th><th>Created</th><th>Scheduled</th><th>Created by</th></tr></thead><tbody>{% for row in isa_panel.linked_appointment_created_records %}<tr><td>{{ row.name }}</td><td>{{ row.date }}</td><td>{{ row.scheduled }}</td><td>{{ row.creator }}</td></tr>{% endfor %}</tbody></table><div class="small text-muted p-2">A calendar record is not proof that an appointment was held.</div></div></details>{% endif %}
+    {% if isa_panel.verified_tagged_offer_rows %}<details class="sc-detail-group mt-2"><summary>Linked Offers Out this week</summary><div class="sc-detail-body table-responsive"><table class="table table-sm sc-table mb-0"><thead><tr><th>Client</th><th>Property</th><th>Receiving agent</th></tr></thead><tbody>{% for row in isa_panel.verified_tagged_offer_rows %}<tr><td>{{ row.name }}</td><td>{{ row.address }}</td><td>{{ row.agent }}</td></tr>{% endfor %}</tbody></table></div></details>{% endif %}
+  </div>
+  {% else %}
+  <div class="sc-surface text-muted">Tagged-client results unavailable. Existing production and conversion sections below are unchanged.</div>
+  {% endif %}
+</section>
+{% endif %}
+
 <section class="sc-section" id="scorecard-overall">
   <div class="sc-section-head"><div><div class="sc-section-kicker">01 · At a glance</div><div class="sc-section-title">Overall Business</div></div><div class="sc-section-note">Business health, plan and pace before operational detail</div></div>
   <div class="sc-business-grid">
@@ -125,7 +159,7 @@
       <div class="sc-metrics"><div class="sc-metric"><div class="sc-metric-label">Units</div><div class="sc-metric-value">{{ ytd_units }}</div></div><div class="sc-metric"><div class="sc-metric-label">Volume</div><div class="sc-metric-value" title="${{ '{:,.0f}'.format(ytd_volume) }}">{{ compact_money(ytd_volume) }}</div></div><div class="sc-metric"><div class="sc-metric-label">GCI to agent</div><div class="sc-metric-value" title="${{ '{:,.0f}'.format(ytd_income) }}">{{ compact_money(ytd_income) }}</div></div></div>
     </a>
     <a href="#" class="sc-business-card sc-drill-link" data-type="pending" aria-label="View under-contract deals">
-      <div class="sc-business-label"><span><i class="bi bi-file-earmark-check-fill me-1" style="color:#b45309;"></i>Under Contract</span><span class="sc-business-hint">View {{ pending_units }} deal{{ '' if pending_units == 1 else 's' }} ›</span></div>
+      <div class="sc-business-label"><span><i class="bi bi-file-earmark-check-fill me-1" style="color:#b45309;"></i>Under Contract (Current)</span><span class="sc-business-hint">View {{ pending_units }} deal{{ '' if pending_units == 1 else 's' }} ›</span></div>
       <div class="sc-metrics"><div class="sc-metric"><div class="sc-metric-label">Units</div><div class="sc-metric-value">{{ pending_units }}</div></div><div class="sc-metric"><div class="sc-metric-label">Volume</div><div class="sc-metric-value" title="${{ '{:,.0f}'.format(pending_volume) }}">{{ compact_money(pending_volume) }}</div></div><div class="sc-metric"><div class="sc-metric-label">GCI to agent</div><div class="sc-metric-value" title="${{ '{:,.0f}'.format(pending_income) }}">{{ compact_money(pending_income) }}</div></div></div>
     </a>
     <a href="#" class="sc-business-card sc-drill-link" data-type="pipeline" aria-label="View active buyer and seller pipeline">
@@ -137,7 +171,7 @@
       <div class="sc-metrics"><div class="sc-metric"><div class="sc-metric-label">Units</div><div class="sc-metric-value">{{ proj_units }}</div></div><div class="sc-metric"><div class="sc-metric-label">Volume</div><div class="sc-metric-value">{{ compact_money(proj_volume) }}</div></div><div class="sc-metric"><div class="sc-metric-label">GCI to agent</div><div class="sc-metric-value">{{ compact_money(proj_income) }}</div></div></div>
     </button>
   </div>
-  <div class="collapse mt-2" id="projection-method"><div class="alert alert-light border mb-0 small"><strong>Projection:</strong> {% if division == 'Commercial' %}Commercial: closed + pending due this year; no speculative new deals.{% elif division == 'all' %}Residential seasonal pace plus commercial closed and pending due this year; no speculative new commercial deals.{% else %}Closed production + current pending business + seasonal new production expected after the pending window. It never projects below Closed + Pending.{% endif %}</div></div>
+  <div class="collapse mt-2" id="projection-method"><div class="alert alert-light border mb-0 small"><strong>Projection:</strong> {% if division == 'Commercial' %}Commercial: closed + pending projected to close this year; no speculative new deals.{% elif division == 'all' %}Residential seasonal pace plus commercial closed and pending projected to close this year; no speculative new commercial deals.{% else %}Closed production + pending projected to close this year + seasonal new production expected after the pending window. This annual forecast excludes pending projected for later years and undated pending.{% endif %}</div></div>
 
   <div class="sc-overview-grid">
     <div class="sc-surface">
@@ -328,7 +362,7 @@
 const SC_AGENT_ID={{ agent.id }};
 const SC_YEAR={{ year }};
 const SC_DIVISION={{ division|tojson }};
-const DRILL_LABELS={self_gen:'Self-Gen (SOI) — Rolling 12 Months',team_lead:'Company Lead Deals — Rolling 12 Months',closed:'Closed Deals — {{ year }}',pending:'Under Contract — {{ year }}',pipeline:'Active Buyer & Seller Pipeline — {{ year }}'};
+const DRILL_LABELS={self_gen:'Self-Gen (SOI) — Rolling 12 Months',team_lead:'Company Lead Deals — Rolling 12 Months',closed:'Closed Deals — {{ year }}',pending:'Under Contract — Current',pipeline:'Active Buyer & Seller Pipeline — {{ year }}'};
 function closeScDrawer(){document.getElementById('sc-drawer-overlay').style.display='none';document.getElementById('sc-drawer').classList.remove('open');}
 function openScDrawer(type){const overlay=document.getElementById('sc-drawer-overlay'),drawer=document.getElementById('sc-drawer'),title=document.getElementById('sc-drawer-title'),body=document.getElementById('sc-drawer-body');title.textContent=DRILL_LABELS[type]||type;body.innerHTML='<div class="text-center py-5 text-muted"><span class="spinner-border spinner-border-sm me-2"></span>Loading…</div>';overlay.style.display='block';drawer.classList.add('open');fetch(`/scorecard/${SC_AGENT_ID}/drill?type=${encodeURIComponent(type)}&year=${SC_YEAR}&division=${encodeURIComponent(SC_DIVISION)}`).then(r=>{if(!r.ok)throw new Error(r.status);return r.json()}).then(renderScDrawer).catch(()=>{body.innerHTML='<div class="text-danger p-3">Failed to load data.</div>'});}
 function escapeHtml(value){const div=document.createElement('div');div.textContent=value??'';return div.innerHTML;}

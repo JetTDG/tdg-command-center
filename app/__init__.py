@@ -37,7 +37,7 @@ def create_app():
     def load_user(user_id):
         return User.query.get(int(user_id))
 
-    from app.routes import auth, main, sms_consent, incoming_offer_reporting, transaction_event_reporting
+    from app.routes import auth, main, sms_consent, incoming_offer_reporting, transaction_event_reporting, jetai_askjet_reports, company_production, jetai_agent_reporting, jetai_self_reporting, jetai_company_operations, jetai_addendum_lookup
     from app.routes import gl
     from app.routes import docs
     auth.init_oauth(app)
@@ -48,6 +48,12 @@ def create_app():
     app.register_blueprint(sms_consent.bp)
     app.register_blueprint(incoming_offer_reporting.bp)
     app.register_blueprint(transaction_event_reporting.bp)
+    app.register_blueprint(jetai_askjet_reports.bp)
+    app.register_blueprint(company_production.bp)
+    app.register_blueprint(jetai_agent_reporting.bp)
+    app.register_blueprint(jetai_self_reporting.bp)
+    app.register_blueprint(jetai_company_operations.bp)
+    app.register_blueprint(jetai_addendum_lookup.bp)
 
     # Agents are self-service users: their own scorecard is their complete
     # authenticated Jet Center surface. Enforce this server-side instead of

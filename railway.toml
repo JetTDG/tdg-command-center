@@ -1,5 +1,5 @@
 [deploy]
-startCommand = "flask db upgrade && gunicorn run:app --bind 0.0.0.0:$PORT --workers 2 --timeout 60"
+startCommand = "SKIP_DB_CREATE_ALL=1 flask db upgrade && python scripts/cleanup_gl_scan_quality.py && gunicorn run:app --bind 0.0.0.0:$PORT --workers 2 --timeout 60"
 healthcheckPath = "/health"
 healthcheckTimeout = 30
 

@@ -58,9 +58,9 @@ Purchase Agreement: https://drive.google.com/file/d/1xk-3gxc3lf5l9b6_yu0v6m7CgNK
 Purchase Agreement Request: https://docs.google.com/forms/d/e/1FAIpQLSc39MntLsAd_rWzge1lvCDuAPQenBOk0I4NOUpKSFwxJpVPhw/viewform
 Cartus Form: https://drive.google.com/file/d/1Aqg33OmcuBhPEv62Au99R0HYeXArw4Tf/view
 Addendum Buyer: https://docs.google.com/document/d/19l53D-E3YEY34cDh4hPB68N3Bii3bqMimDKxhB9UP_M/edit
-Buyer Addendum Request Form: https://docs.google.com/forms/d/1yuGQVA-SZa-bAMyvdrYnop2DP5ioiKSljJgeH7EUsDk/viewform
+Buyer Addendum Request Form (Jet Docs): https://app.getjetai.com/addendum-desk/new?side=buyer
 Addendum Seller: https://docs.google.com/document/d/19l53D-E3YEY34cDh4hPB68N3Bii3bqMimDKxhB9UP_M/edit
-Seller Addendum Request Form: https://docs.google.com/forms/d/1mK_fIJilX38DTSfB4xP2sU-XzB5RTul7iTSXRyFti2w/viewform
+Seller Addendum Request Form (Jet Docs): https://app.getjetai.com/addendum-desk/new?side=seller
 
 === MARKETING ===
 TDG Client Google Review Request: https://g.page/r/CQ7obhcCbLHhEBE/review

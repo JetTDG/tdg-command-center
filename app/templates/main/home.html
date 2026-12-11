@@ -82,14 +82,14 @@
 <div class="row g-3 mb-3 home-kpi-row" id="home-kpi-pipeline">
   <div class="col-12 col-md-4">
     <div class="stat-card h-100">
-      <div class="stat-label">Pending (Projected)</div>
+      <div class="stat-label">Current Pending (All Close Years)</div>
       <div class="stat-value"><button type="button" class="transaction-drill-number" id="k-pending-count" data-luxury-drill="pending" data-drill-surface="home" data-drill-year="{{ year }}" aria-disabled="true">{{ pending_count }}</button></div>
       <div class="stat-sub">MTD: <span id="k-pending-uc-mtd">{{ pending_uc_mtd }}</span></div>
     </div>
   </div>
   <div class="col-12 col-md-4">
     <div class="stat-card h-100">
-      <div class="stat-label">Pending Company GCI / Revenue</div>
+      <div class="stat-label">Current Pending Company GCI / Revenue</div>
       <div class="stat-value"><button type="button" class="transaction-drill-number" id="k-pending-gci" data-luxury-drill="pending" data-drill-surface="home" data-drill-year="{{ year }}" aria-disabled="true">${{ "{:,.0f}".format(pending_gci) }}</button></div>
       <div class="stat-sub"><span id="k-pending-count2">{{ pending_count }}</span> deals in pending</div>
     </div>

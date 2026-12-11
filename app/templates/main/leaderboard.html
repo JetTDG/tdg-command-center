@@ -1,5 +1,13 @@
 {% extends 'base.html' %}
 {% block title %}Leaderboard — Jet Center{% endblock %}
+{% block extra_head %}
+<style>
+  .lb-sort { border:0; background:transparent; color:inherit; font:inherit; font-weight:inherit; text-transform:inherit; letter-spacing:inherit; padding:.35rem .15rem; cursor:pointer; white-space:nowrap; }
+  .lb-sort:hover, .lb-sort:focus-visible { color:var(--tdg-gold); text-decoration:underline; }
+  .lb-sort:focus-visible { outline:2px solid currentColor; outline-offset:2px; }
+  .lb-sort-indicator { font-size:.85em; margin-left:.15rem; }
+</style>
+{% endblock %}
 {% block content %}
 <div class="page-title">Leaderboard</div>
 <div class="page-subtitle">Agent rankings by GCI</div>
@@ -48,12 +56,12 @@
   </li>
   <li class="nav-item" role="presentation">
     <button class="nav-link" id="tab-pending" data-bs-toggle="tab" data-bs-target="#pane-pending" type="button" role="tab">
-      Pending
+      Current Pending
     </button>
   </li>
   <li class="nav-item" role="presentation">
     <button class="nav-link" id="tab-combined" data-bs-toggle="tab" data-bs-target="#pane-combined" type="button" role="tab">
-      Closed + Pending
+      Closed + Current Pending
     </button>
   </li>
 </ul>
@@ -66,15 +74,15 @@
     <div class="table-responsive">
       <table class="table table-hover mb-0">
         <thead><tr>
-          <th style="width:40px">Rank</th>
-          <th>Agent</th>
-          <th class="text-end">GCI</th>
-          <th class="text-center">Units</th>
-          <th class="text-end">Volume</th>
+          <th scope="col" style="width:80px"><button type="button" class="lb-sort" data-sort="rank">Rank <span class="lb-sort-indicator" aria-hidden="true">↕</span></button></th>
+          <th scope="col"><button type="button" class="lb-sort" data-sort="agent">Agent <span class="lb-sort-indicator" aria-hidden="true">↕</span></button></th>
+          <th scope="col" class="text-end" aria-sort="descending"><button type="button" class="lb-sort" data-sort="gci">GCI <span class="lb-sort-indicator" aria-hidden="true">↓</span></button></th>
+          <th scope="col" class="text-center"><button type="button" class="lb-sort" data-sort="units">Units <span class="lb-sort-indicator" aria-hidden="true">↕</span></button></th>
+          <th scope="col" class="text-end"><button type="button" class="lb-sort" data-sort="volume">Volume <span class="lb-sort-indicator" aria-hidden="true">↕</span></button></th>
         </tr></thead>
         <tbody>
           {% for row in rows %}
-          <tr>
+          <tr data-rank="{{ loop.index }}" data-agent="{{ row.name or '' }}" data-gci="{{ row.gci }}" data-units="{{ row.units }}" data-volume="{{ row.volume }}">
             <td>
               <span class="rank-badge rank-{{ loop.index if loop.index <= 3 else 'other' }}">{{ loop.index }}</span>
             </td>
@@ -111,4 +119,49 @@
   </div>
 
 </div>
+{% endblock %}
+{% block extra_js %}
+<script>
+// Each tab ranks the selected metric highest-first, even when displayed low-to-high.
+document.querySelectorAll('#lbTabContent table').forEach(table => {
+  const tbody = table.tBodies[0];
+  const originalOrder = new Map(Array.from(tbody.querySelectorAll('tr[data-rank]')).map((row, index) => [row, index]));
+  table.querySelectorAll('.lb-sort').forEach(button => {
+    button.addEventListener('click', () => {
+      const key = button.dataset.sort;
+      const header = button.closest('th');
+      const direction = header.getAttribute('aria-sort') === 'ascending' ? 'descending' : 'ascending';
+      const factor = direction === 'ascending' ? 1 : -1;
+      const rows = Array.from(tbody.querySelectorAll('tr[data-rank]'));
+      if (['gci', 'units', 'volume'].includes(key)) {
+        // Sequential places; equal values retain their original GCI ordering.
+        rows.sort((a, b) => Number(b.dataset[key]) - Number(a.dataset[key]) || originalOrder.get(a) - originalOrder.get(b));
+        rows.forEach((row, index) => {
+          const rank = index + 1;
+          row.dataset.rank = rank;
+          const badge = row.querySelector('.rank-badge');
+          badge.textContent = rank;
+          badge.className = `rank-badge rank-${rank <= 3 ? rank : 'other'}`;
+        });
+        if (direction === 'ascending') rows.reverse();
+      } else {
+        // Name sorting preserves metric ranks; Rank sorts those current ranks.
+        rows.sort((a, b) => {
+          const primary = key === 'agent'
+            ? a.dataset.agent.localeCompare(b.dataset.agent, undefined, {sensitivity:'base', numeric:true})
+            : Number(a.dataset.rank) - Number(b.dataset.rank);
+          return factor * primary || originalOrder.get(a) - originalOrder.get(b);
+        });
+      }
+      rows.forEach(row => tbody.appendChild(row));
+      table.querySelectorAll('thead th').forEach(th => {
+        th.removeAttribute('aria-sort');
+        th.querySelector('.lb-sort-indicator').textContent = '↕';
+      });
+      header.setAttribute('aria-sort', direction);
+      button.querySelector('.lb-sort-indicator').textContent = direction === 'ascending' ? '↑' : '↓';
+    });
+  });
+});
+</script>
 {% endblock %}
